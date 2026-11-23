@@ -125,14 +125,13 @@ func isNoServerStderr(s string) bool {
 }
 
 func classifyStderr(data []byte) error {
-	// Only exact errno diagnostics distinguish a missing endpoint from permission,
-	// malformed sockets, and vendor-specific failures. Diagnostics remain available.
-	s := string(data)
-	if strings.Contains(s, "Permission denied") || strings.Contains(s, "Operation not permitted") {
-		return os.ErrPermission
-	}
-
+	s := strings.TrimRight(string(data), "\r\n")
 	if isNoServerStderr(s) {
+		if strings.HasPrefix(s, "error connecting to ") &&
+			(strings.HasSuffix(s, " (Permission denied)") || strings.HasSuffix(s, " (Operation not permitted)")) {
+			return os.ErrPermission
+		}
+
 		return ErrNoServer
 	}
 

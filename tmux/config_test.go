@@ -550,13 +550,15 @@ func TestErrorRedactionAndEffects(t *testing.T) {
 	}
 }
 
-func TestStderrClassifiesMissingAndDuplicateSessions(t *testing.T) {
+func TestStderrClassifiesTmuxDiagnostics(t *testing.T) {
 	for _, tc := range []struct {
 		stderr string
 		want   error
 	}{
 		{stderr: "no such session: $9\n", want: ErrNotFound},
 		{stderr: "duplicate session: fixture\n", want: ErrAlreadyExists},
+		{stderr: "error connecting to /socket (Permission denied)\n", want: os.ErrPermission},
+		{stderr: "error connecting to /Permission denied (No such file or directory)\n", want: ErrNoServer},
 		{stderr: "no such session", want: nil},
 		{stderr: "duplicate session", want: nil},
 	} {

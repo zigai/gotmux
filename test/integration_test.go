@@ -19,6 +19,21 @@ import (
 	"github.com/zigai/gotmux/tmuxtest"
 )
 
+func TestIntegrationMissingTargetWithPermissionWords(t *testing.T) {
+	s := tmuxtest.NewServer(t)
+
+	cmd, err := tmux.NewCommand("kill-session", "-t", "Permission denied")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := s.Run(t.Context(), cmd)
+	if !errors.Is(err, tmux.ErrNotFound) || errors.Is(err, os.ErrPermission) {
+		t.Fatalf("stderr %q: not found = %t, permission denied = %t", r.Stderr,
+			errors.Is(err, tmux.ErrNotFound), errors.Is(err, os.ErrPermission))
+	}
+}
+
 func TestIntegrationInspectCreateAndCapture(t *testing.T) {
 	s := tmuxtest.NewServer(t)
 	ctx := integrationContext(t)
