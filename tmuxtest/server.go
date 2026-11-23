@@ -62,13 +62,16 @@ func NewServer(tb testing.TB) *tmux.Server {
 
 	dir := fixtureDirectory(tb)
 
-	var (
-		server   *tmux.Server
-		identity tmux.Value[tmux.ServerIdentity]
-	)
+	var server *tmux.Server
 
 	tb.Cleanup(func() {
-		cleanupDaemon(tb, server, identity, dir)
+		if !cleanupDaemon(tb, server, dir) {
+			return
+		}
+
+		if err := os.RemoveAll(dir); err != nil {
+			tb.Errorf("remove fixture directory %s: %v", dir, err)
+		}
 	})
 
 	config := filepath.Join(dir, "tmux.conf")
@@ -108,10 +111,6 @@ func NewServer(tb testing.TB) *tmux.Server {
 		Program: tmux.Exec("/bin/sh"),
 		Size:    tmux.Size{Width: defaultWidth, Height: defaultHeight},
 	})
-	if session.Valid() {
-		identity = tmux.PresentValue(session.ServerIdentity())
-	}
-
 	if err != nil {
 		tb.Fatalf("start isolated tmux at %s: %v", dir, err)
 	}
@@ -123,49 +122,61 @@ func NewServer(tb testing.TB) *tmux.Server {
 	return server
 }
 
-func cleanupDaemon(
-	tb testing.TB,
-	server *tmux.Server,
-	identity tmux.Value[tmux.ServerIdentity],
-	dir string,
-) {
+func cleanupDaemon(tb testing.TB, server *tmux.Server, dir string) bool {
 	tb.Helper()
+
+	if server == nil {
+		return true
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
 
-	if server == nil {
-		return
-	}
+	var panes []tmux.PaneInfo
 
-	id, known := identity.Get()
-	if !known {
-		info, e := server.Probe(ctx)
-		if e == nil {
-			id = info.Identity
-			known = true
-		} else if !errors.Is(e, tmux.ErrNoServer) {
-			tb.Errorf("fixture cleanup could not verify daemon at %s: %v", dir, e)
+	for {
+		info, err := server.Probe(ctx)
+		if errors.Is(err, tmux.ErrNoServer) {
+			break
 		}
-	}
 
-	if !known {
-		return
-	}
+		if err != nil {
+			tb.Errorf("fixture cleanup could not verify daemon at %s: %v", dir, err)
 
-	panes, err := livePanes(ctx, server)
-	if err != nil && !errors.Is(err, tmux.ErrNoServer) {
-		tb.Errorf("fixture cleanup could not list panes at %s: %v", dir, err)
-	}
+			return false
+		}
 
-	err = server.KillMatching(ctx, id)
-	if err != nil && !errors.Is(err, tmux.ErrNoServer) {
-		tb.Errorf("fixture cleanup failed at %s: %v", dir, err)
+		live, err := livePanes(ctx, server)
+		if err != nil && !errors.Is(err, tmux.ErrNoServer) &&
+			!errors.Is(err, tmux.ErrServerChanged) {
+			tb.Errorf("fixture cleanup could not list panes at %s: %v", dir, err)
+		}
+
+		panes = append(panes, live...)
+
+		err = server.KillMatching(ctx, info.Identity)
+		if errors.Is(err, tmux.ErrServerChanged) || errors.Is(err, tmux.ErrNoServer) {
+			continue
+		}
+
+		if err != nil {
+			tb.Errorf("fixture cleanup failed at %s: %v", dir, err)
+
+			return false
+		}
+
+		if err := waitForExit(ctx, info.Identity.PID); err != nil {
+			tb.Errorf("fixture daemon outlived cleanup at %s: %v", dir, err)
+
+			return false
+		}
 	}
 
 	// Pane programs outlive the server for a moment and may still write into HOME, which is
 	// the fixture directory, such as bash saving its history on SIGHUP.
 	waitForPanePrograms(ctx, tb, panes, dir)
+
+	return true
 }
 
 func livePanes(ctx context.Context, server *tmux.Server) ([]tmux.PaneInfo, error) {
@@ -227,12 +238,6 @@ func fixtureDirectory(tb testing.TB) string {
 	if err != nil {
 		tb.Fatal(err)
 	}
-
-	tb.Cleanup(func() {
-		if err := os.RemoveAll(dir); err != nil {
-			tb.Errorf("remove fixture directory %s: %v", dir, err)
-		}
-	})
 
 	return dir
 }

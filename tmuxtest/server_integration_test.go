@@ -47,6 +47,42 @@ func TestLongNameAndCleanup(t *testing.T) {
 	}
 }
 
+func TestCleanupKillsReplacementDaemon(t *testing.T) {
+	var pid int
+
+	t.Run("restarted-fixture", func(t *testing.T) {
+		server := tmuxtest.NewServer(t)
+		if err := server.Kill(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := server.NewSession(
+			t.Context(),
+			tmux.NewSessionOptions{Name: "replacement"},
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		info, err := server.Probe(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		pid = info.Identity.PID
+	})
+
+	if pid <= 0 {
+		return
+	}
+
+	if err := syscall.Kill(pid, 0); err == nil {
+		_ = syscall.Kill(pid, syscall.SIGTERM)
+		t.Fatalf("replacement daemon %d outlived cleanup", pid)
+	} else if !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("probe replacement daemon %d: %v", pid, err)
+	}
+}
+
 func TestCleanupWaitsForPaneProgramsToExit(t *testing.T) {
 	var pid int
 
