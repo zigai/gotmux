@@ -370,6 +370,37 @@ func assertPreservedRespawnRejected(t *testing.T, target string) {
 	}
 }
 
+func TestIntegrationCaptureRejectsBuffer(t *testing.T) {
+	server, session, ctx := apiFixture(t)
+
+	panes, err := session.Panes(ctx)
+	if err != nil || len(panes) != 1 {
+		t.Fatalf("fixture panes = %v, %v", panes, err)
+	}
+
+	pane := panes[0].Handle()
+
+	const name = "capture-buffer"
+
+	buffer, err := tmux.NamedBuffer(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	opts := tmux.CaptureOptions{Buffer: name}
+	if _, err := pane.Capture(ctx, opts); !errors.Is(err, tmux.ErrInvalidArgument) {
+		t.Errorf("Capture: got %v, want ErrInvalidArgument", err)
+	}
+
+	if _, err := pane.CaptureWithTitle(ctx, opts); !errors.Is(err, tmux.ErrInvalidArgument) {
+		t.Errorf("CaptureWithTitle: got %v, want ErrInvalidArgument", err)
+	}
+
+	if _, err := server.ReadBuffer(ctx, buffer); !errors.Is(err, tmux.ErrNotFound) {
+		t.Errorf("reading rejected capture buffer: got %v, want ErrNotFound", err)
+	}
+}
+
 func TestIntegrationCaptureEscapeOptions(t *testing.T) {
 	_, session, ctx := apiFixture(t)
 

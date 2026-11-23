@@ -430,9 +430,14 @@ func sendTextArgs(text string, hex bool) ([]string, error) {
 // Capture returns owned bytes without trimming or decoding. Control mode cannot
 // unambiguously frame arbitrary captured terminal output; explicitly select
 // p.ViaSubprocess() for that operation on a control-bound pane.
+// Use [Pane.CaptureToBuffer] to capture into a buffer.
 func (p Pane) Capture(ctx context.Context, opts CaptureOptions) ([]byte, error) {
 	if err := p.h.check(); err != nil {
 		return nil, opError("Pane.Capture", err)
+	}
+
+	if opts.Buffer != "" {
+		return nil, opError("Pane.Capture", invalid("capture buffer"))
 	}
 
 	args, err := captureArgs(p.h.id, opts)
@@ -476,9 +481,14 @@ func (p Pane) Capture(ctx context.Context, opts CaptureOptions) ([]byte, error) 
 }
 
 // CaptureWithTitle captures the pane's visible text or scrollback and returns its title in a single round-trip.
+// Use [Pane.CaptureToBuffer] to capture into a buffer.
 func (p Pane) CaptureWithTitle(ctx context.Context, opts CaptureOptions) (CaptureResult, error) {
 	if err := p.h.check(); err != nil {
 		return CaptureResult{}, opError("Pane.CaptureWithTitle", err)
+	}
+
+	if opts.Buffer != "" {
+		return CaptureResult{}, opError("Pane.CaptureWithTitle", invalid("capture buffer"))
 	}
 
 	capArgs, err := captureArgs(p.h.id, opts)
