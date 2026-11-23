@@ -2,6 +2,8 @@ package tmux
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -84,6 +86,69 @@ func TestDecodeReadRejectsMalformedOutput(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, _, err := s.decodeRead(tc.data, true, requests); !errors.Is(err, wire.ErrRecord) {
 				t.Fatalf("err = %v, want ErrRecord", err)
+			}
+		})
+	}
+}
+
+func TestRecordRetryReportsSubprocessFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(*testing.T, *Server) error
+	}{
+		{"read", func(t *testing.T, s *Server) error {
+			t.Helper()
+
+			_, err := s.Sessions(t.Context())
+
+			return err
+		}},
+		{"list", func(t *testing.T, s *Server) error {
+			t.Helper()
+
+			ctx, op, err := s.begin(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer op.close()
+
+			_, err = s.sessions(ctx, "Server.Sessions", op, ServerIdentity{}, QueryOptions{})
+
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, dir := standInServer(t, DefaultLimits(), func(dir string) string {
+				return "cd '" + dir + "' || exit 2\n" + `if [ ! -e called ]; then
+	: > called
+	cat response
+	exit 0
+fi
+printf 'no server running on fixture socket\n' >&2
+exit 1
+`
+			})
+
+			output := "TGO1:1:a\n"
+			if tc.name == "read" {
+				output = fixtureIdentityRecord(s) + output
+			}
+
+			if err := os.WriteFile(
+				filepath.Join(dir, "response"),
+				[]byte(output),
+				0o600,
+			); err != nil {
+				t.Fatal(err)
+			}
+
+			err := tc.run(t, s)
+			if !errors.Is(err, ErrNoServer) || outcomeOf(err).Effect == EffectConfirmed {
+				t.Fatalf(
+					"retry: got %v, effect %v; want ErrNoServer without confirmed effect",
+					err,
+					outcomeOf(err).Effect,
+				)
 			}
 		})
 	}

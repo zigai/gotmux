@@ -745,12 +745,12 @@ func (s *Server) runRecordReadChunk(
 
 	retried, retryErr := s.execute(ctx, op, p, g, nil)
 	if retryErr != nil {
-		return nil, readError(label, err)
+		return nil, retryErr
 	}
 
 	retriedRows, _, decodeErr := decodeReadListSections(retried.Stdout, &info, requests, false)
 	if decodeErr != nil {
-		return nil, readError(label, err)
+		return nil, readError(label, decodeErr)
 	}
 
 	return retriedRows, nil

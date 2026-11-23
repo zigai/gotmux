@@ -283,7 +283,7 @@ func (s *Server) readRecordsWithSections(
 
 	retried, retryErr := s.execute(ctx, op, p, g, nil)
 	if retryErr != nil {
-		return ServerInfo{}, nil, nil, readError(label, err)
+		return ServerInfo{}, nil, nil, retryErr
 	}
 
 	retriedInfo, retriedRows, retriedChunks, decodeErr := s.decodeReadWithSections(
@@ -294,7 +294,7 @@ func (s *Server) readRecordsWithSections(
 		rawBoundary,
 	)
 	if decodeErr != nil {
-		return ServerInfo{}, nil, nil, readError(label, err)
+		return ServerInfo{}, nil, nil, readError(label, decodeErr)
 	}
 
 	return retriedInfo, retriedRows, retriedChunks, nil

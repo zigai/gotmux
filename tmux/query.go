@@ -206,6 +206,7 @@ func listCommandAndArgs(kind ObjectKind, target string) (string, []string, error
 
 func (s *Server) parseOrRetry(
 	ctx context.Context,
+	label string,
 	op *operation,
 	p plan,
 	g *guard,
@@ -215,22 +216,19 @@ func (s *Server) parseOrRetry(
 ) ([]rawRecord, error) {
 	rows, err := parseRawRows(r.Stdout, fields, kind)
 	if err == nil || !errors.Is(err, wire.ErrRecord) {
-		return rows, err
+		return rows, afterError(label, err)
 	}
 
 	time.Sleep(retryBackoff)
 
 	retried, retryErr := s.execute(ctx, op, p, g, nil)
 	if retryErr != nil {
-		return nil, err
+		return nil, retryErr
 	}
 
 	retriedRows, parseErr := parseRawRows(retried.Stdout, fields, kind)
-	if parseErr != nil {
-		return nil, err
-	}
 
-	return retriedRows, nil
+	return retriedRows, afterError(label, parseErr)
 }
 
 func (s *Server) listRaw(
@@ -260,12 +258,7 @@ func (s *Server) listRaw(
 		return nil, err
 	}
 
-	rows, err := s.parseOrRetry(ctx, op, p, g, r, req.fields, string(kind))
-	if err != nil {
-		return nil, afterError(label, err)
-	}
-
-	return rows, nil
+	return s.parseOrRetry(ctx, label, op, p, g, r, req.fields, string(kind))
 }
 
 // Sessions queries all active sessions on the daemon, returning their point-in-time
@@ -611,9 +604,9 @@ func (s *Server) inspect(
 		return rawRecord{}, err
 	}
 
-	rows, err := s.parseOrRetry(ctx, op, p, g, r, req.fields, string(kind))
+	rows, err := s.parseOrRetry(ctx, label, op, p, g, r, req.fields, string(kind))
 	if err != nil {
-		return rawRecord{}, afterError(label, err)
+		return rawRecord{}, err
 	}
 
 	return inspectedRow(label, kind, rows)
