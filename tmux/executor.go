@@ -188,12 +188,23 @@ func (s *Server) execute(
 
 	g, p = s.resolveGuard(p, g)
 
-	n, err := s.checkInputLimit(op, p, input)
+	var args []string
+
+	if s.conn == nil {
+		var err error
+
+		args, err = p.argv()
+		if err != nil {
+			return failed(err)
+		}
+	}
+
+	n, err := s.checkInputLimit(op, p, args, input)
 	if err != nil {
 		return failed(err)
 	}
 
-	r, err := s.dispatchPlan(ctx, op, p, n, input)
+	r, err := s.dispatchPlan(ctx, op, p, args, n, input)
 	if g != nil {
 		r, err = g.unwrap(r, err)
 	}
@@ -227,26 +238,34 @@ func planName(p plan) string {
 	return "sequence"
 }
 
-func (s *Server) checkInputLimit(op *operation, p plan, input []byte) (int64, error) {
-	n, err := p.size(op.input)
+func (s *Server) checkInputLimit(
+	op *operation,
+	p plan,
+	args []string,
+	input []byte,
+) (int64, error) {
+	budget := op.input - int64(len(input))
+	if budget < 0 {
+		return 0, ErrInputLimit
+	}
+
+	var (
+		total int64
+		err   error
+	)
+
+	if s.conn != nil {
+		total, err = p.size(budget - controlWireOverhead)
+		total += controlWireOverhead
+	} else {
+		total, err = argvSize(args, budget)
+	}
+
 	if err != nil {
 		return 0, err
 	}
 
-	total := n
-	if s.conn != nil {
-		if n > op.input-controlWireOverhead {
-			return 0, ErrInputLimit
-		}
-
-		total += controlWireOverhead
-	}
-
-	if int64(len(input)) > op.input-total {
-		return 0, ErrInputLimit
-	}
-
-	op.input -= total + int64(len(input))
+	op.input = budget - total
 
 	return total, nil
 }
@@ -267,6 +286,7 @@ func (s *Server) dispatchPlan(
 	ctx context.Context,
 	op *operation,
 	p plan,
+	args []string,
 	n int64,
 	input []byte,
 ) (Result, error) {
@@ -280,11 +300,6 @@ func (s *Server) dispatchPlan(
 		op.stderr -= int64(len(r.Stderr))
 
 		return r, err
-	}
-
-	args, err := p.argv()
-	if err != nil {
-		return failedResult(), err
 	}
 
 	base := s.baseArgs(p.allowStart)

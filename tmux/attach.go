@@ -289,12 +289,13 @@ func (s Session) attachmentArgs(opts AttachOptions) ([]string, error) {
 	p := plan{nodes: []wireNode{conditionNode(s.h.origin.condition(),
 		[]wireNode{leaf(command(subArgs[0], subArgs[1:]...))},
 		[]wireNode{markerNode(guardServerChanged)}, "")}, mode: replyEmpty, allowStart: false}
-	if _, err := p.size(s.h.server.config.Limits.InputBytes); err != nil {
-		return nil, err
-	}
 
 	argv, err := p.argv()
 	if err != nil {
+		return nil, err
+	}
+
+	if _, err := argvSize(argv, s.h.server.config.Limits.InputBytes); err != nil {
 		return nil, err
 	}
 
@@ -415,12 +416,12 @@ func (s *Server) prepareRawArgv(
 		p.nodes = append(p.nodes, leaf(c))
 	}
 
-	if _, err := p.size(s.config.Limits.InputBytes); err != nil {
+	args, err := p.argv()
+	if err != nil {
 		return nil, opError(opName, err)
 	}
 
-	args, err := p.argv()
-	if err != nil {
+	if _, err := argvSize(args, s.config.Limits.InputBytes); err != nil {
 		return nil, opError(opName, err)
 	}
 

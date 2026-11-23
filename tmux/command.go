@@ -727,6 +727,18 @@ func (p plan) argv() ([]string, error) {
 	return out, nil
 }
 
+func argvSize(args []string, limit int64) (int64, error) {
+	remaining := limit
+	for _, arg := range args {
+		remaining -= int64(len(arg))
+		if remaining < 0 {
+			return 0, ErrInputLimit
+		}
+	}
+
+	return limit - remaining, nil
+}
+
 // Run executes one raw tmux command against the server and returns its captured output.
 // Unlike typed handle methods, Run is endpoint-relative and omits daemon identity guards.
 // Over control mode, use [Connection.SubprocessServer] instead (returns [ErrTransportUnsupported]).

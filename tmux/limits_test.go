@@ -272,6 +272,35 @@ esac
 	}
 }
 
+func TestInputLimitCountsSubprocessArgvBytes(t *testing.T) {
+	arg := strings.Repeat("é", 10)
+
+	cmd, err := NewCommand("display-message", arg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	input := []byte("hello")
+	limit := int64(len("display-message") + len(arg) + len(input))
+	s, _ := standInServer(t, limitsWith(0, 0, limit, 0), func(string) string {
+		return `printf '%s' "$5"` + "\n"
+	})
+
+	r, err := s.RunWith(t.Context(), cmd, RunOptions{Start: StartPolicyAllowStart, Input: input})
+	if err != nil || !strings.Contains(string(r.Stdout), arg) {
+		t.Fatalf("command at input limit: stdout %q, error %v", r.Stdout, err)
+	}
+
+	_, err = s.RunWith(
+		t.Context(),
+		cmd,
+		RunOptions{Start: StartPolicyAllowStart, Input: append(input, '!')},
+	)
+	if !errors.Is(err, ErrInputLimit) {
+		t.Fatalf("command over input limit: got %v, want ErrInputLimit", err)
+	}
+}
+
 func TestInputLimitSendsNothing(t *testing.T) {
 	s, dir := standInServer(t, limitsWith(0, 0, 64, 0), func(dir string) string {
 		return "touch '" + filepath.Join(dir, "ran") + "'\n"
