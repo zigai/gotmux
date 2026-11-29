@@ -403,3 +403,34 @@ func TestIntegrationCoordinationShellAndLock(t *testing.T) {
 		t.Fatalf("Server.LockScreen failed: %v", err)
 	}
 }
+
+func TestIntegrationShellScriptsReachShellLiterally(t *testing.T) {
+	server, session, ctx := apiFixture(t)
+
+	res, err := server.RunShell(
+		ctx,
+		`x=a/b/c; printf '%s %s' "${x##*/}" '#{session_name} %H'`,
+		tmux.RunShellOptions{},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got, want := string(bytes.TrimSpace(res.Stdout)), "c #{session_name} %H"; got != want {
+		t.Fatalf("run-shell stdout = %q, want %q", got, want)
+	}
+
+	cmdTrue := testCommand(t, "set-option", "-t", string(session.ID()), "@if_literal", "true")
+	cmdFalse := testCommand(t, "set-option", "-t", string(session.ID()), "@if_literal", "false")
+
+	if err := server.IfShell(
+		ctx,
+		`x=a/b/c; [ "${x##*/}" = c ] && [ '#{session_name}' = '#''{session_name}' ]`,
+		testSequence(t, cmdTrue),
+		testSequence(t, cmdFalse),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	assertUserOption(t, ctx, session, "@if_literal", "true")
+}

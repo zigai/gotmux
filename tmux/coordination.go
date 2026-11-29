@@ -198,7 +198,7 @@ func runShellArgs(script string, opts RunShellOptions) ([]string, error) {
 		args = append(args, "-t", opts.Target)
 	}
 
-	args = append(args, "--", script)
+	args = append(args, "--", wire.LiteralFormat(script))
 
 	return args, nil
 }
@@ -270,7 +270,7 @@ func (s *Server) IfShell(
 	}
 
 	node := wireNode{name: "if-shell", args: []wireArg{
-		{text: shellCommand, nested: nil},
+		{text: wire.LiteralFormat(shellCommand), nested: nil},
 		{text: "", nested: ifTrue.nodes()},
 	}}
 	if len(ifFalse.commands) > 0 {

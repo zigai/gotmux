@@ -836,7 +836,7 @@ func (p Pane) Pipe(ctx context.Context, script string, opts PipeOptions) error {
 		args = append(args, "-O")
 	}
 
-	args = append(args, "--", script)
+	args = append(args, "--", wire.LiteralTimeFormat(script))
 
 	return p.h.act(ctx, "Pane.Pipe", "pipe-pane", args...)
 }

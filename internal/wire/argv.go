@@ -52,6 +52,12 @@ func ValidCommand(s string) bool {
 // LiteralFormat escapes format expansion, independently of command-text quoting.
 func LiteralFormat(s string) string { return strings.ReplaceAll(s, "#", "#{a:35}") }
 
+// LiteralTimeFormat escapes strftime and format expansion for tmux arguments
+// that pass through format_expand_time.
+func LiteralTimeFormat(s string) string {
+	return strings.ReplaceAll(LiteralFormat(s), "%", "%%")
+}
+
 func (q QuoteWriter) Write(p []byte) (int, error) {
 	start := 0
 

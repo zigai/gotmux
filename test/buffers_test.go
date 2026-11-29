@@ -515,3 +515,27 @@ func assertBufferAbsent(t *testing.T, ctx context.Context, server *tmux.Server, 
 		t.Fatalf("buffer %q still exists", name)
 	}
 }
+
+func TestIntegrationPipeScriptReachesShellLiterally(t *testing.T) {
+	_, session, ctx := apiFixture(t)
+	dir, pane := outputProducer(t, ctx, session)
+
+	path := filepath.Join(dir, "literal")
+	script := `x=a/b/c; printf '%s %s\n' "${x##*/}" 'x#{pane_id}y %s %%' > '` + path + `.tmp'` +
+		` && mv '` + path + `.tmp' '` + path + `'`
+
+	if err := pane.Pipe(ctx, script, tmux.PipeOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	awaitFile(t, ctx, path)
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got, want := string(data), "c x#{pane_id}y %s %%\n"; got != want {
+		t.Fatalf("pipe script wrote %q, want %q", got, want)
+	}
+}
