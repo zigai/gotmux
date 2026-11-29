@@ -1918,15 +1918,24 @@ func promptHistoryEntries(stdout []byte) []string {
 	return entries
 }
 
+func validPrompt(template PromptTemplate, opts PromptOptions) bool {
+	return template != "" && wire.ValidString(string(template)) && wire.ValidString(opts.Label) &&
+		wire.ValidString(opts.Initial) &&
+		(!opts.Numeric || !opts.SingleCharacter)
+}
+
 func promptArgs(clientID string, template PromptTemplate, opts PromptOptions) ([]string, error) {
-	if template == "" || !wire.ValidString(string(template)) || !wire.ValidString(opts.Label) ||
-		!wire.ValidString(opts.Initial) ||
-		(opts.Numeric && opts.SingleCharacter) {
+	if !validPrompt(template, opts) {
 		return nil, invalid("prompt")
 	}
 
 	// Without -b, the invoking client waits until a user answers the prompt.
 	args := []string{"-b", "-t", clientID}
+	if opts.Label != "" || opts.Initial != "" {
+		// -l keeps commas literal; otherwise tmux opens one prompt per comma-separated piece.
+		args = append(args, "-l")
+	}
+
 	if opts.Label != "" {
 		args = append(args, "-p", wire.LiteralFormat(opts.Label))
 	}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -256,7 +257,8 @@ func TestIntegrationClientPrompt(t *testing.T) {
 
 	var options tmux.PromptOptions
 
-	options.Label = "TGO_PROMPT_READY"
+	options.Label = "TGO_PROMPT_READY, answer"
+	options.Initial = "first,second "
 	template := tmux.PromptTemplate(
 		"set-option -t " + string(session.ID()) + " @prompt-effect '%%'",
 	)
@@ -270,14 +272,23 @@ func TestIntegrationClientPrompt(t *testing.T) {
 		t,
 		ctx,
 		"prompt rendered",
-		func() bool { return output.contains("TGO_PROMPT_READY") },
+		func() bool { return output.contains("TGO_PROMPT_READY, answer") },
 	)
 
 	if _, err := terminal.WriteString("typed-value\r"); err != nil {
 		t.Fatal(err)
 	}
 
-	awaitUserOption(t, ctx, session, "@prompt-effect", "typed-value")
+	awaitUserOption(t, ctx, session, "@prompt-effect", "first,second typed-value")
+
+	history, err := server.PromptHistory(ctx, "command")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if want := []string{"first,second typed-value"}; !slices.Equal(history, want) {
+		t.Fatalf("command prompt history = %q, want %q", history, want)
+	}
 }
 
 func TestIntegrationClientPopup(t *testing.T) {
