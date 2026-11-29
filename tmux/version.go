@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/zigai/gotmux/internal/schema"
 	"github.com/zigai/gotmux/internal/wire"
 )
 
@@ -17,12 +18,16 @@ const (
 	unsupportedStartupVersion = "TGO-GUARD-1:unsupported-version\n"
 	minMajorVersion           = 3
 	minMinorVersion           = 6
+
+	unversionedPrefix = "openbsd-"
 )
 
 var versionPattern = regexp.MustCompile(`^(?:([a-zA-Z_-]+)-)?(\d+)\.(\d+)([a-z]?)(.*)$`)
 
 // Version retains the exact version string reported by tmux alongside parsed numeric components.
 // Recognized is true only for canonical stable releases (e.g. "3.6", "3.6a"); git/vendor builds return false.
+// OpenBSD base builds report "openbsd-<OS release>"; they keep zero Major and Minor
+// and the whole string as Suffix, because the release number is not a tmux version.
 type (
 	Version struct {
 		// Raw is the original unparsed version string (e.g. "tmux 3.6a").
@@ -75,6 +80,12 @@ func ParseVersion(raw string) Version {
 		return v
 	}
 
+	if strings.HasPrefix(s, unversionedPrefix) {
+		v.Suffix = s
+
+		return v
+	}
+
 	m := versionPattern.FindStringSubmatch(s)
 	if m == nil {
 		return v
@@ -112,7 +123,7 @@ func ParseVersion(raw string) Version {
 }
 
 // AtLeast reports whether the version's major and minor numbers are greater than
-// or equal to the specified numbers.
+// or equal to the specified numbers. It is false for an unversioned OpenBSD build.
 func (v Version) AtLeast(major int, minor int) bool {
 	return v.Major > major || (v.Major == major && v.Minor >= minor)
 }
@@ -120,12 +131,32 @@ func (v Version) AtLeast(major int, minor int) bool {
 // String returns the raw version string originally parsed.
 func (v Version) String() string { return v.Raw }
 
+func (v Version) unversioned() bool {
+	return v.Major == 0 && v.Minor == 0 && strings.HasPrefix(v.Suffix, unversionedPrefix)
+}
+
 func supportedVersion(v Version) error {
+	if v.unversioned() {
+		return unsupportedVersion(
+			"tmux version (cannot verify 3.6+ from an OpenBSD release string)",
+			v,
+		)
+	}
+
 	if v.Major > minMajorVersion || (v.Major == minMajorVersion && v.Minor >= minMinorVersion) {
 		return nil
 	}
 
 	return unsupportedVersion("tmux version (requires 3.6+)", v)
+}
+
+func daemonVersion(d *recordDecoder) (Version, error) {
+	v := ParseVersion(d.str("version"))
+	if v.unversioned() && d.str(schema.FeatureEvidence) != "" {
+		return v, nil
+	}
+
+	return v, supportedVersion(v)
 }
 
 // Version reports the version of the selected tmux binary without starting or contacting a daemon.
@@ -245,7 +276,17 @@ func (s *Server) Capabilities(ctx context.Context) (Capabilities, error) {
 	return c, nil
 }
 
-func startupVersionCondition() string { return "#{m/r:" + supportedStablePattern + ",#{version}}" }
+func startupVersionCondition() string {
+	return startupCondition("#{version}", "#{"+schema.FeatureEvidence+"}")
+}
+
+// startupCondition takes the version and feature evidence as format expressions; an
+// unversioned build passes on the same non-empty evidence that daemonVersion accepts.
+func startupCondition(version string, evidence string) string {
+	return "#{?#{m:" + unversionedPrefix + "*," + version + "}," +
+		"#{?" + evidence + ",1,0}," +
+		"#{m/r:" + supportedStablePattern + "," + version + "}}"
+}
 
 // HasCommand reports whether the daemon advertises a native command. It does not
 // imply a typed library wrapper or availability over the selected transport.

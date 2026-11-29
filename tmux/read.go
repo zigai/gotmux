@@ -286,12 +286,12 @@ func (s *Server) serverInfo(raw map[string]string) (ServerInfo, error) {
 		d.fail("identity", ErrServerChanged)
 	}
 
-	v := ParseVersion(d.str("version"))
+	v, err := daemonVersion(d)
 	if d.err != nil {
 		return ServerInfo{}, afterError("Server.Probe", d.err)
 	}
 
-	if err := supportedVersion(v); err != nil {
+	if err != nil {
 		return ServerInfo{}, err
 	}
 

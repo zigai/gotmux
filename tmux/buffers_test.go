@@ -83,7 +83,7 @@ func TestBoundBufferReadRequiresGuard(t *testing.T) {
 
 func TestEmptySetBufferRejected(t *testing.T) {
 	s, response, _ := mockScriptServer(t)
-	probe := wire.EncodeRecord([]string{"42", "100", s.endpoint.String(), "3.6"})
+	probe := wire.EncodeRecord([]string{"42", "100", s.endpoint.String(), "3.6", "1048576"})
 	writeMockResponse(t, response, probe)
 	marker := filepath.Join(filepath.Dir(response), "probed")
 

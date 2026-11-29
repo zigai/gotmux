@@ -52,7 +52,7 @@ func fixtureIdentity(s *Server) ServerIdentity {
 }
 
 func fixtureIdentityRecord(s *Server) string {
-	return string(wire.EncodeRecord([]string{"42", "100", s.endpoint.String(), "3.8"}))
+	return string(wire.EncodeRecord([]string{"42", "100", s.endpoint.String(), "3.8", "1048576"}))
 }
 
 func mockScriptServer(t *testing.T) (*Server, string, string) {

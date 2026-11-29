@@ -44,10 +44,21 @@ func RecordFormat(fields []string) string {
 	fmt.Fprintf(&b, "%s%d:", RecordPrefix, len(fields))
 
 	for _, f := range fields {
-		fmt.Fprintf(&b, "%c#{q:%s}%c", quotedFieldStart, f, quotedFieldEnd)
+		b.WriteString(QuotedField(f))
 	}
 
 	return b.String()
+}
+
+// QuotedField formats one quoted record field expanding the format field f.
+func QuotedField(f string) string {
+	// A field carrying its own modifier (such as t:name) joins q with ";".
+	sep := ":"
+	if strings.Contains(f, ":") {
+		sep = ";"
+	}
+
+	return fmt.Sprintf("%c#{q%s%s}%c", quotedFieldStart, sep, f, quotedFieldEnd)
 }
 
 // ExpressionsFormat formats multiple expressions into a single length-prefixed netstring record.

@@ -2,8 +2,11 @@
 // Fields in these lists are an explicit supported schema, not all tmux formats.
 package schema
 
+// FeatureEvidence is non-empty only on a daemon with the tmux 3.6 input-buffer-size option.
+var FeatureEvidence = OptionEvidence("input-buffer-size")
+
 var (
-	Identity = []string{"pid", "start_time", "socket_path", "version"}
+	Identity = []string{"pid", "start_time", "socket_path", "version", FeatureEvidence}
 	Session  = []string{
 		"session_id",
 		"session_name",
@@ -81,3 +84,8 @@ func WithIdentity(fields []string) []string {
 	out := append([]string{}, Identity...)
 	return append(out, fields...)
 }
+
+// OptionEvidence is a record field that expands to a non-empty value only when the daemon
+// has the named option. The t: modifier stops tmux from falling back to an environment
+// variable of the same name, which a plain #{option} lookup does.
+func OptionEvidence(option string) string { return "t:" + option }

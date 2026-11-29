@@ -179,8 +179,8 @@ func TestMetamorphicSequenceEquivalence(t *testing.T) {
 	server := tmuxtest.NewServer(t)
 
 	info, err := server.Probe(t.Context())
-	if err != nil || !info.Version.AtLeast(3, 6) {
-		t.Fatalf("probe failed or tmux version < 3.6: %v (info: %+v)", err, info)
+	if err != nil || !supportedDaemonVersion(info.Version) {
+		t.Fatalf("probe failed or unsupported tmux version: %v (info: %+v)", err, info)
 	}
 
 	var trialCounter atomic.Uint64
@@ -262,8 +262,8 @@ func TestMetamorphicSequenceAssociativity(t *testing.T) {
 	server := tmuxtest.NewServer(t)
 
 	info, err := server.Probe(t.Context())
-	if err != nil || !info.Version.AtLeast(3, 6) {
-		t.Fatalf("probe failed or tmux version < 3.6: %v (info: %+v)", err, info)
+	if err != nil || !supportedDaemonVersion(info.Version) {
+		t.Fatalf("probe failed or unsupported tmux version: %v (info: %+v)", err, info)
 	}
 
 	var trialCounter atomic.Uint64

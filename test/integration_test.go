@@ -24,7 +24,7 @@ func TestIntegrationInspectCreateAndCapture(t *testing.T) {
 	ctx := integrationContext(t)
 
 	info, e := s.Probe(ctx)
-	if e != nil || !info.Version.AtLeast(3, 6) {
+	if e != nil || !supportedDaemonVersion(info.Version) {
 		t.Fatal(info, e)
 	}
 

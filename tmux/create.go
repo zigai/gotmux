@@ -278,7 +278,9 @@ func (s *Server) NewSession(ctx context.Context, opts NewSessionOptions) (Sessio
 	if string(r.Stdout) == unsupportedStartupVersion {
 		return Session{}, opError(
 			"Server.NewSession",
-			unsupported("answering tmux version requires recognized stable 3.6+"),
+			unsupported(
+				"answering tmux version requires recognized stable 3.6+ or verifiable 3.6 features",
+			),
 		)
 	}
 
@@ -658,7 +660,8 @@ func (s *Server) resolveStartGuard(
 			return startGuard{guard: nil, allowStart: false}, verErr
 		}
 
-		if verErr := supportedVersion(v); verErr != nil {
+		// An unversioned build is checked by the daemon-side startup condition instead.
+		if verErr := supportedVersion(v); verErr != nil && !v.unversioned() {
 			return startGuard{guard: nil, allowStart: false}, verErr
 		}
 
@@ -945,7 +948,7 @@ func splitRecordFormat(fields []string) string {
 			continue
 		}
 
-		fmt.Fprintf(&b, "=#{q:%s}|", f)
+		b.WriteString(wire.QuotedField(f))
 	}
 
 	return b.String()

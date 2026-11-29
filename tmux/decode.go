@@ -141,8 +141,7 @@ func (s *Server) decoder(
 		d.fail("identity", ErrServerChanged)
 	}
 
-	v := ParseVersion(d.str("version"))
-	if err := supportedVersion(v); err != nil {
+	if _, err := daemonVersion(d); err != nil {
 		d.fail("version", err)
 	}
 

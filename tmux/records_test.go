@@ -803,7 +803,7 @@ func TestOptionalNonnegativeDecoder(t *testing.T) {
 
 func TestRecordSetRejectsMalformedData(t *testing.T) {
 	s := localServer(t)
-	header := wire.EncodeRecord([]string{"42", "100", s.Endpoint().String(), "3.6"})
+	header := wire.EncodeRecord([]string{"42", "100", s.Endpoint().String(), "3.6", "1048576"})
 
 	req, err := recordQueryRequest(
 		RecordQuery{Kind: ObjectKindPane, Fields: []string{"pane_id"}, Filter: ""},
@@ -819,11 +819,13 @@ func TestRecordSetRejectsMalformedData(t *testing.T) {
 		{name: "missing identity", data: wire.EncodeRecord([]string{"%1"})},
 		{
 			name: "extra identity field",
-			data: wire.EncodeRecord([]string{"42", "100", s.Endpoint().String(), "3.6", "extra"}),
+			data: wire.EncodeRecord(
+				[]string{"42", "100", s.Endpoint().String(), "3.6", "1048576", "extra"},
+			),
 		},
 		{
 			name: "invalid identity",
-			data: wire.EncodeRecord([]string{"0", "100", s.Endpoint().String(), "3.6"}),
+			data: wire.EncodeRecord([]string{"0", "100", s.Endpoint().String(), "3.6", "1048576"}),
 		},
 		{name: "torn identity", data: header[:len(header)-1]},
 		{

@@ -672,7 +672,7 @@ func TestIntegrationQueryRecords(t *testing.T) {
 			}
 
 			if records.Identity.ReportedSocket != server.Endpoint().SocketPath ||
-				!records.Version.AtLeast(3, 6) {
+				!supportedDaemonVersion(records.Version) {
 				t.Fatalf("identity/version = %+v, %+v", records.Identity, records.Version)
 			}
 

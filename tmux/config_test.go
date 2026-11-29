@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/zigai/gotmux/internal/schema"
 )
 
 func TestNewIsPureAndCopiesConfig(t *testing.T) {
@@ -302,6 +304,108 @@ func TestVersionGates(t *testing.T) {
 	v := ParseVersion("tmux 3.7c-vendor")
 	if v.Raw != "tmux 3.7c-vendor" || v.Suffix != "-vendor" || v.Recognized {
 		t.Fatal(v)
+	}
+}
+
+func TestOpenBSDReleaseIsNotTmuxVersion(t *testing.T) {
+	v := ParseVersion("tmux openbsd-6.9")
+	if v.Major != 0 || v.Minor != 0 || v.AtLeast(3, 6) || v.Recognized {
+		t.Fatalf("ParseVersion(%q) = %+v, want no tmux version", v.Raw, v)
+	}
+
+	if err := supportedVersion(v); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("supportedVersion(%q) = %v, want ErrUnsupported", v.Raw, err)
+	}
+
+	for _, tc := range []struct {
+		version   string
+		evidence  string
+		supported bool
+	}{
+		{version: "openbsd-7.8", evidence: "1048576", supported: true},
+		{version: "openbsd-6.9", evidence: "", supported: false},
+		{version: "3.5a", evidence: "1048576", supported: false},
+		{version: "3.6", evidence: "", supported: true},
+	} {
+		d := &recordDecoder{
+			kind: "server",
+			raw:  map[string]string{"version": tc.version, schema.FeatureEvidence: tc.evidence},
+		}
+
+		_, err := daemonVersion(d)
+		if (err == nil) != tc.supported {
+			t.Errorf(
+				"daemonVersion(%q, evidence %q) = %v, want supported=%v",
+				tc.version,
+				tc.evidence,
+				err,
+				tc.supported,
+			)
+		}
+	}
+}
+
+// The fake daemon answers new-session as tmux does when the startup condition fails;
+// the integration suite evaluates the condition on a real daemon.
+func TestNewSessionStartupGateForUnversionedBuild(t *testing.T) {
+	for _, tc := range []struct {
+		version     string
+		wantStarted bool
+	}{
+		{version: "openbsd-7.8", wantStarted: true},
+		{version: "3.5a", wantStarted: false},
+	} {
+		t.Run(tc.version, func(t *testing.T) {
+			dir := t.TempDir()
+			binary, started := filepath.Join(dir, "tmux"), filepath.Join(dir, "started")
+			script := "#!/bin/sh\n" +
+				"case \"$1\" in -V) echo 'tmux " + tc.version + "'; exit 0;; esac\n" +
+				"case \"$*\" in *new-session*) printf '%s' \"$*\" > '" + started + "'; printf '%s' '" +
+				strings.TrimSuffix(unsupportedStartupVersion, "\n") + "\n'; exit 0;; esac\n" +
+				"echo 'no server running on " + dir + "/s' >&2; exit 1\n"
+
+			if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			s, err := New(Config{
+				Binary:     binary,
+				SocketPath: filepath.Join(dir, "s"),
+				SocketName: "",
+				ConfigFile: "",
+				Env:        []string{},
+				Dir:        dir,
+				Limits: Limits{
+					CommandTimeout: 0,
+					OutputBytes:    0,
+					InputBytes:     0,
+					Concurrent:     0,
+				},
+				UTF8:             UTF8Default,
+				Colors256:        false,
+				TerminalFeatures: nil,
+				LogLevel:         LogLevelNone,
+				LoginShell:       false,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_, err = s.NewSession(t.Context(), NewSessionOptions{})
+			if !errors.Is(err, ErrUnsupported) {
+				t.Fatalf("NewSession = %v, want ErrUnsupported", err)
+			}
+
+			_, statErr := os.Stat(started)
+			if gotStarted := statErr == nil; gotStarted != tc.wantStarted {
+				t.Fatalf(
+					"daemon start attempted = %v, want %v (err %v)",
+					gotStarted,
+					tc.wantStarted,
+					err,
+				)
+			}
+		})
 	}
 }
 
