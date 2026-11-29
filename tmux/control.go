@@ -131,6 +131,8 @@ type Connection struct {
 	normal  bool
 	streams map[*EventStream]struct{}
 	//exhaustruct:optional
+	draining []*EventStream
+	//exhaustruct:optional
 	eventReserved int64
 	count         *semaphore.Weighted
 	bytes         *semaphore.Weighted
@@ -149,6 +151,8 @@ type Connection struct {
 	diagnostics *buffer
 	//exhaustruct:optional
 	stopOnce sync.Once
+	//exhaustruct:optional
+	disposeOnce sync.Once
 	//exhaustruct:optional
 	clientMu sync.Mutex
 	//exhaustruct:optional
@@ -400,6 +404,18 @@ func (c *Connection) Close() error {
 
 	c.stop(nil, true)
 
+	// Every Close waits here until the streams left draining by an earlier stop are discarded.
+	c.disposeOnce.Do(func() {
+		c.mu.Lock()
+		draining := c.draining
+		c.draining = nil
+		c.mu.Unlock()
+
+		for _, s := range draining {
+			s.finish(ErrClosed, true)
+		}
+	})
+
 	timer := time.NewTimer(shutdownBudget)
 	defer timer.Stop()
 
@@ -518,6 +534,10 @@ func (c *Connection) stop(err error, normal bool) {
 		for s := range c.streams {
 			streams = append(streams, s)
 		}
+
+		if !normal {
+			c.draining = streams
+		}
 		c.mu.Unlock()
 		close(c.stopCh)
 		c.cancel(errors.Join(ErrClosed, err))
@@ -535,7 +555,7 @@ func (c *Connection) stop(err error, normal bool) {
 		}
 
 		for _, s := range streams {
-			s.finish(errors.Join(ErrClosed, err))
+			s.finish(errors.Join(ErrClosed, err), normal)
 		}
 	})
 }

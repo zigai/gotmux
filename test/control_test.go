@@ -332,3 +332,43 @@ func TestIntegrationKilledControlClientReportsItsExit(t *testing.T) {
 		t.Fatalf("killed client wait = %v, want ErrClosed with its exit status", err)
 	}
 }
+
+func TestIntegrationEventStreamDeliversExitBeforeClose(t *testing.T) {
+	server, session, ctx := apiFixture(t)
+
+	conn, err := server.OpenControl(ctx, session.ID(), tmux.ControlOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	closeOnCleanup(t, conn)
+
+	stream, err := conn.Events(ctx, tmux.EventOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stream.Close() }()
+
+	if err := session.Kill(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var names []string
+
+	for {
+		event, err := stream.Next(ctx)
+		if err != nil {
+			if !errors.Is(err, tmux.ErrClosed) {
+				t.Fatalf("terminal error = %v, want ErrClosed", err)
+			}
+
+			break
+		}
+
+		names = append(names, event.RawName())
+	}
+
+	if len(names) == 0 || names[len(names)-1] != "exit" {
+		t.Fatalf("events before close = %q, want them to end with exit", names)
+	}
+}

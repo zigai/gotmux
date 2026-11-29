@@ -49,12 +49,16 @@ type EventStream struct {
 	bytes    int64
 	maxBytes int64
 	maxCount int
+	lifetime context.Context //nolint:containedctx // Events binds the stream to its caller's context
 	done     chan struct{}
+	drained  chan struct{}
 	wake     chan struct{}
 	//exhaustruct:optional
 	terminal error
 	//exhaustruct:optional
 	releaseOnce sync.Once
+	//exhaustruct:optional
+	drainedOnce sync.Once
 	//exhaustruct:optional
 	reading atomic.Bool
 }
@@ -93,26 +97,45 @@ func (c *Connection) Events(ctx context.Context, opts EventOptions) (*EventStrea
 		return nil, opError("Connection.Events", err)
 	}
 
-	s := newEventStream(c, opts.MaxBytes, opts.MaxCount)
+	s := newEventStream(ctx, c, opts.MaxBytes, opts.MaxCount)
 	c.streams[s] = struct{}{}
 	c.eventReserved += opts.MaxBytes
 
-	go func() {
-		select {
-		case <-ctx.Done():
-			s.finish(ctx.Err())
-		case <-s.done:
-		case <-c.stopCh:
-			s.finish(c.closedError())
-		}
-	}()
+	go c.superviseStream(ctx, s)
 	c.mu.Unlock()
 
 	return s, nil
 }
 
+func (c *Connection) superviseStream(ctx context.Context, s *EventStream) {
+	select {
+	case <-ctx.Done():
+		s.finish(ctx.Err(), true)
+
+		return
+	case <-s.done:
+	case <-c.stopCh:
+		// Only an explicit Connection.Close discards events queued before the stop.
+		c.mu.Lock()
+		normal := c.normal
+		c.mu.Unlock()
+		s.finish(c.closedError(), normal)
+	}
+
+	// A draining stream stays owned by its lifetime until the reader empties it.
+	select {
+	case <-ctx.Done():
+		s.finish(ctx.Err(), true)
+	case <-s.drained:
+	}
+}
+
 // Next blocks until the next [Event] is available, the stream closes, or ctx expires.
 //
+// When the connection ends on its own (tmux exit, EOF, or a protocol error),
+// Next delivers the events queued before the end, then the terminal error.
+// Closing the stream or the connection, or ending the stream's lifetime context,
+// discards those events.
 // Only one reader may call Next at a time. If ctx expires, Next returns ctx.Err()
 // while keeping unread events queued safely for subsequent calls.
 // Returns [io.EOF] when the stream is closed via [EventStream.Close].
@@ -131,30 +154,13 @@ func (s *EventStream) Next(ctx context.Context) (Event, error) {
 	defer s.reading.Store(false)
 
 	for {
-		s.mu.Lock()
-		if s.terminal != nil {
-			err := s.terminal
-			s.mu.Unlock()
-
-			return nil, err
+		if err := s.lifetime.Err(); err != nil {
+			s.finish(err, true)
 		}
 
-		if err := ctx.Err(); err != nil {
-			s.mu.Unlock()
-			return nil, err //nolint:wrapcheck // context cancellation is intentionally returned unwrapped
+		if event, ok, err := s.dequeue(ctx); ok {
+			return event, err
 		}
-
-		if len(s.queue) > 0 {
-			event := s.queue[0]
-			s.bytes -= event.eventBytes()
-			copy(s.queue, s.queue[1:])
-			s.queue[len(s.queue)-1] = nil
-			s.queue = s.queue[:len(s.queue)-1]
-			s.mu.Unlock()
-
-			return event, nil
-		}
-		s.mu.Unlock()
 
 		select {
 		case <-ctx.Done():
@@ -172,9 +178,43 @@ func (s *EventStream) Close() error {
 		return ErrInvalidHandle
 	}
 
-	s.finish(io.EOF)
+	s.finish(io.EOF, true)
 
 	return nil
+}
+
+func (s *EventStream) dequeue(ctx context.Context) (Event, bool, error) {
+	s.mu.Lock()
+	if s.terminal != nil && len(s.queue) == 0 {
+		err := s.terminal
+		s.mu.Unlock()
+
+		return nil, true, err
+	}
+
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return nil, true, err //nolint:wrapcheck // context cancellation is intentionally returned unwrapped
+	}
+
+	if len(s.queue) == 0 {
+		s.mu.Unlock()
+		return nil, false, nil
+	}
+
+	event := s.queue[0]
+	s.bytes -= event.eventBytes()
+	copy(s.queue, s.queue[1:])
+	s.queue[len(s.queue)-1] = nil
+	s.queue = s.queue[:len(s.queue)-1]
+	drained := s.terminal != nil && len(s.queue) == 0
+	s.mu.Unlock()
+
+	if drained {
+		s.markDrained()
+	}
+
+	return event, true, nil
 }
 
 func (c *Connection) checkStreamCapacity(maxBytes int64) error {
@@ -185,12 +225,19 @@ func (c *Connection) checkStreamCapacity(maxBytes int64) error {
 	return nil
 }
 
-func newEventStream(conn *Connection, maxBytes int64, maxCount int) *EventStream {
+func newEventStream(
+	lifetime context.Context,
+	conn *Connection,
+	maxBytes int64,
+	maxCount int,
+) *EventStream {
 	return &EventStream{
 		conn:     conn,
+		lifetime: lifetime,
 		maxBytes: maxBytes,
 		maxCount: maxCount,
 		done:     make(chan struct{}),
+		drained:  make(chan struct{}),
 		wake:     make(chan struct{}, 1),
 	}
 }
@@ -228,24 +275,39 @@ func (s *EventStream) release() {
 	})
 }
 
-func (s *EventStream) finish(err error) {
+func (s *EventStream) finish(err error, discard bool) {
 	if err == nil {
 		err = io.EOF
 	}
 
 	s.mu.Lock()
-	if s.terminal != nil {
-		s.mu.Unlock()
-		return
+
+	first := s.terminal == nil
+	if first {
+		s.terminal = err
 	}
 
-	s.terminal = err
-	clear(s.queue)
-	s.queue = nil
-	s.bytes = 0
+	if discard {
+		clear(s.queue)
+		s.queue = nil
+		s.bytes = 0
+	}
+
+	drained := len(s.queue) == 0
 	s.mu.Unlock()
-	s.release()
-	close(s.done)
+
+	if first {
+		s.release()
+		close(s.done)
+	}
+
+	if drained {
+		s.markDrained()
+	}
+}
+
+func (s *EventStream) markDrained() {
+	s.drainedOnce.Do(func() { close(s.drained) })
 }
 
 func (s *EventStream) push(e Event) {
@@ -259,7 +321,7 @@ func (s *EventStream) push(e Event) {
 
 	if len(s.queue) >= s.maxCount || n > s.maxBytes-s.bytes {
 		s.mu.Unlock()
-		s.finish(ErrEventsLost)
+		s.finish(ErrEventsLost, true)
 
 		return
 	}

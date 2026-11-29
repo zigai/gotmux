@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"testing"
 	"time"
 
@@ -347,6 +348,232 @@ func TestControlWireFault_UnsolicitedExit(t *testing.T) {
 	f.assertCleanup(t)
 }
 
+func TestControlWireFault_StreamsDrainEventsQueuedBeforeEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		end   string
+		names []string
+	}{
+		{name: "exit", end: "%exit\n", names: []string{"sessions-changed", "exit"}},
+		{name: "eof", end: "", names: []string{"sessions-changed"}},
+		{name: "protocol error", end: "%begin 1 4 1\n", names: []string{"sessions-changed"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newControlWireFixture(t, 2)
+
+			stream, err := f.c.Events(t.Context(), EventOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := io.WriteString(f.stdoutWr, "%sessions-changed\n"+tc.end); err != nil {
+				t.Fatal(err)
+			}
+
+			_ = f.stdoutWr.Close()
+
+			select {
+			case <-f.c.stopCh:
+			case <-time.After(2 * time.Second):
+				t.Fatal("connection did not stop")
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+
+			var names []string
+
+			for {
+				event, err := stream.Next(ctx)
+				if err != nil {
+					if !errors.Is(err, ErrClosed) {
+						t.Fatalf("terminal error = %v, want ErrClosed", err)
+					}
+
+					break
+				}
+
+				names = append(names, event.RawName())
+			}
+
+			if !slices.Equal(names, tc.names) {
+				t.Fatalf("events = %q, want %q", names, tc.names)
+			}
+
+			assertStreamWatcherReleased(t, stream)
+			f.assertCleanup(t)
+		})
+	}
+}
+
+func TestControlWireFault_DisposalDiscardsDrainingStream(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		dispose func(t *testing.T, f *controlWireFixture, stream *EventStream, endLifetime context.CancelFunc)
+	}{
+		{
+			name: "stream close",
+			dispose: func(t *testing.T, _ *controlWireFixture, stream *EventStream, _ context.CancelFunc) {
+				t.Helper()
+
+				if err := stream.Close(); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "connection close",
+			dispose: func(t *testing.T, f *controlWireFixture, _ *EventStream, _ context.CancelFunc) {
+				t.Helper()
+				f.assertCleanup(t)
+			},
+		},
+		{
+			name: "lifetime cancel",
+			dispose: func(t *testing.T, _ *controlWireFixture, _ *EventStream, endLifetime context.CancelFunc) {
+				t.Helper()
+				endLifetime()
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newControlWireFixture(t, 2)
+
+			life, endLifetime := context.WithCancel(t.Context())
+			defer endLifetime()
+
+			stream, err := f.c.Events(life, EventOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := io.WriteString(f.stdoutWr, "%sessions-changed\n%exit\n"); err != nil {
+				t.Fatal(err)
+			}
+
+			_ = f.stdoutWr.Close()
+
+			select {
+			case <-f.c.stopCh:
+			case <-time.After(2 * time.Second):
+				t.Fatal("connection did not stop")
+			}
+
+			tc.dispose(t, f, stream, endLifetime)
+
+			event, err := stream.Next(context.Background())
+			if err == nil {
+				t.Fatalf("Next after disposal delivered %q", event.RawName())
+			}
+
+			stream.mu.Lock()
+			queued, retained := len(stream.queue), stream.bytes
+			stream.mu.Unlock()
+
+			if queued != 0 || retained != 0 {
+				t.Fatalf("disposed stream retained %d events, %d bytes", queued, retained)
+			}
+
+			assertStreamWatcherReleased(t, stream)
+			f.assertCleanup(t)
+		})
+	}
+}
+
+// The test holds the stream lock so the first Close stalls while discarding the queue.
+func TestControlWireFault_ConcurrentCloseWaitsForDrainingDisposal(t *testing.T) {
+	f := newControlWireFixture(t, 2)
+
+	stream, err := f.c.Events(t.Context(), EventOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := io.WriteString(f.stdoutWr, "%sessions-changed\n%exit\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = f.stdoutWr.Close()
+
+	select {
+	case <-f.c.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("connection did not finish")
+	}
+
+	stream.mu.Lock()
+
+	first := make(chan error, 1)
+
+	go func() { first <- f.c.Close() }()
+
+	deadline := time.Now().Add(2 * time.Second)
+
+	for {
+		f.c.mu.Lock()
+		claimed := f.c.draining == nil
+		f.c.mu.Unlock()
+
+		if claimed {
+			break
+		}
+
+		if time.Now().After(deadline) {
+			stream.mu.Unlock()
+			t.Fatal("first Close did not start disposing draining streams")
+		}
+
+		runtime.Gosched()
+	}
+
+	second := make(chan error, 1)
+
+	go func() { second <- f.c.Close() }()
+
+	select {
+	case err := <-second:
+		queued := len(stream.queue)
+		stream.mu.Unlock()
+		t.Fatalf(
+			"second Close returned %v while the draining stream still held %d events",
+			err,
+			queued,
+		)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	stream.mu.Unlock()
+
+	for _, ch := range []chan error{first, second} {
+		select {
+		case err := <-ch:
+			if errors.Is(err, ErrShutdownIncomplete) {
+				t.Fatalf("Close = %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close did not return after disposal")
+		}
+	}
+
+	if event, err := stream.Next(context.Background()); err == nil {
+		t.Fatalf("Next after Close delivered %q", event.RawName())
+	}
+
+	assertStreamWatcherReleased(t, stream)
+	f.assertCleanup(t)
+}
+
+// The per-stream watcher goroutine exits once the stream is drained.
+func assertStreamWatcherReleased(t *testing.T, stream *EventStream) {
+	t.Helper()
+
+	select {
+	case <-stream.drained:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stream watcher still waiting for the stream to drain")
+	}
+}
+
 func TestControlWireFault_OutputLimitExceeded(t *testing.T) {
 	f := newControlWireFixture(t, 2)
 
@@ -394,7 +621,7 @@ func TestControlStartupBindsVerifiedIdentity(t *testing.T) {
 
 	for name, stdout := range map[string]string{
 		"missing identity record": "",
-		"unsupported version":     string(wire.EncodeRecord([]string{"42", "100", s.endpoint.String(), "3.2"})),
+		"unsupported version":     string(wire.EncodeRecord([]string{"42", "100", s.endpoint.String(), "3.2", ""})),
 		"two identity records":    fixtureIdentityRecord(s) + fixtureIdentityRecord(s),
 	} {
 		t.Run(name, func(t *testing.T) {

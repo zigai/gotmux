@@ -15,7 +15,8 @@ import (
 
 // This model executes against the real queue implementation. It checks payload
 // identity/order, retained terminal errors, and reservation conservation after
-// overflow, normal closure, individual-read cancellation, and lifetime expiry.
+// overflow, normal closure, individual-read cancellation, lifetime expiry,
+// connection-driven draining, and connection closure.
 func TestRapidEventStreamStateMachine(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		m := newRapidEventStreamModel(rt)
@@ -23,7 +24,7 @@ func TestRapidEventStreamStateMachine(t *testing.T) {
 
 		steps := rapid.IntRange(1, 120).Draw(rt, "steps")
 		for step := range steps {
-			action := rapid.IntRange(0, 5).Draw(rt, fmt.Sprintf("action-%d", step))
+			action := rapid.IntRange(0, 7).Draw(rt, fmt.Sprintf("action-%d", step))
 			switch action {
 			case 0, 1:
 				m.stepPush(step)
@@ -35,6 +36,10 @@ func TestRapidEventStreamStateMachine(t *testing.T) {
 				m.stepClose()
 			case 5:
 				m.stepExpireLifetime()
+			case 6:
+				m.stepConnectionEnds()
+			case 7:
+				m.stepConnectionClose()
 			}
 
 			m.verifyInvariants()
@@ -69,12 +74,16 @@ func newRapidEventStreamModel(rt *rapid.T) *rapidEventStreamModel {
 		},
 	)
 
+	// No reader runs, so the connection counts as already shut down for Close.
+	done := make(chan struct{})
+	close(done)
+
 	c := &Connection{
 		cancel:  cancel,
 		stopCh:  make(chan struct{}),
 		opts:    opts,
 		streams: map[*EventStream]struct{}{},
-		done:    make(chan struct{}),
+		done:    done,
 	}
 
 	life, end := context.WithCancel(context.Background())
@@ -136,7 +145,7 @@ func (m *rapidEventStreamModel) stepNext() {
 	}
 
 	got, err := m.s.Next(context.Background())
-	if m.terminal != nil {
+	if len(m.expected) == 0 {
 		if !errors.Is(err, m.terminal) {
 			m.rt.Fatalf("terminal %v != %v", err, m.terminal)
 		}
@@ -167,7 +176,7 @@ func (m *rapidEventStreamModel) stepCancelRead() {
 	_, err := m.s.Next(readCtx)
 
 	want := m.terminal
-	if want == nil {
+	if want == nil || len(m.expected) > 0 {
 		want = context.Canceled
 	}
 
@@ -181,23 +190,43 @@ func (m *rapidEventStreamModel) stepClose() {
 
 	if m.terminal == nil {
 		m.terminal = io.EOF
-		m.expected = nil
 	}
+
+	m.expected = nil
 }
 
 func (m *rapidEventStreamModel) stepExpireLifetime() {
 	m.end()
 
 	select {
-	case <-m.s.done:
+	case <-m.s.drained:
 	case <-time.After(time.Second):
 		m.rt.Fatal("lifetime cancellation stalled")
 	}
 
 	if m.terminal == nil {
 		m.terminal = context.Canceled
-		m.expected = nil
 	}
+
+	m.expected = nil
+}
+
+func (m *rapidEventStreamModel) stepConnectionEnds() {
+	m.c.stop(io.ErrUnexpectedEOF, false)
+
+	if m.terminal == nil {
+		m.terminal = ErrClosed
+	}
+}
+
+func (m *rapidEventStreamModel) stepConnectionClose() {
+	_ = m.c.Close()
+
+	if m.terminal == nil {
+		m.terminal = ErrClosed
+	}
+
+	m.expected = nil
 }
 
 func (m *rapidEventStreamModel) verifyInvariants() {
