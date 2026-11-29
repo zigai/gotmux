@@ -1040,3 +1040,32 @@ func TestMessageWithRoundsDurationUpToMilliseconds(t *testing.T) {
 		})
 	}
 }
+
+func TestPromptHistoryEntries(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stdout string
+		want   []string
+	}{
+		{name: "no output", stdout: "", want: nil},
+		{name: "empty single type", stdout: "History for command:\n\n\n", want: nil},
+		{
+			name:   "empty all types",
+			stdout: "History for command:\n\n\nHistory for search:\n\n\n",
+			want:   nil,
+		},
+		{
+			name: "entries keep separators in their text",
+			stdout: "History for command:\n\n1: display hi, there\n2: x: y\n10: \n\n" +
+				"History for search:\n\n1: History for command:\n\n",
+			want: []string{"display hi, there", "x: y", "", "History for command:"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := promptHistoryEntries([]byte(tc.stdout))
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("promptHistoryEntries(%q) = %q, want %q", tc.stdout, got, tc.want)
+			}
+		})
+	}
+}

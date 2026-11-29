@@ -25,9 +25,13 @@ func TestIntegrationMessagesAndPromptHistory(t *testing.T) {
 		t.Fatalf("server.Messages(Terminal) failed: %v", err)
 	}
 
-	_, err = server.Messages(ctx, tmux.MessagesOptions{Jobs: true})
+	jobs, err := server.Messages(ctx, tmux.MessagesOptions{Jobs: true})
 	if err != nil {
 		t.Fatalf("server.Messages(Jobs) failed: %v", err)
+	}
+
+	if len(jobs) != 0 {
+		t.Fatalf("server without jobs returned %q", jobs)
 	}
 
 	client, _, _ := uiClient(t, ctx, server, session)
@@ -37,11 +41,30 @@ func TestIntegrationMessagesAndPromptHistory(t *testing.T) {
 		t.Fatalf("client.Messages failed: %v", err)
 	}
 
-	t.Logf("client.Messages count: %d", len(clientMsgs))
+	for i, msg := range clientMsgs {
+		if msg == "" {
+			t.Fatalf("client.Messages entry %d is empty: %q", i, clientMsgs)
+		}
+	}
 
-	_, err = server.PromptHistory(ctx, "command")
+	clientJobs, err := client.Messages(ctx, tmux.MessagesOptions{Jobs: true})
 	if err != nil {
-		t.Fatalf("PromptHistory failed: %v", err)
+		t.Fatalf("client.Messages(Jobs) failed: %v", err)
+	}
+
+	if len(clientJobs) != 0 {
+		t.Fatalf("client without jobs returned %q", clientJobs)
+	}
+
+	for _, promptType := range []string{"", "command"} {
+		history, err := server.PromptHistory(ctx, promptType)
+		if err != nil {
+			t.Fatalf("PromptHistory(%q) failed: %v", promptType, err)
+		}
+
+		if len(history) != 0 {
+			t.Fatalf("empty prompt history %q returned %q", promptType, history)
+		}
 	}
 
 	if err := server.ClearPromptHistory(ctx, "command"); err != nil {

@@ -1050,12 +1050,7 @@ func (s *Server) Messages(ctx context.Context, opts MessagesOptions) ([]string, 
 		return nil, opError("Server.Messages", err)
 	}
 
-	var lines []string
-	for line := range bytes.SplitSeq(bytes.TrimSuffix(r.Stdout, []byte{'\n'}), []byte{'\n'}) {
-		lines = append(lines, string(line))
-	}
-
-	return lines, nil
+	return reportLines(r.Stdout), nil
 }
 
 // Messages returns log messages or terminal capabilities for this specific client (show-messages -t).
@@ -1090,12 +1085,7 @@ func (c Client) Messages(ctx context.Context, opts MessagesOptions) ([]string, e
 		return nil, opError("Client.Messages", err)
 	}
 
-	var lines []string
-	for line := range bytes.SplitSeq(bytes.TrimSuffix(r.Stdout, []byte{'\n'}), []byte{'\n'}) {
-		lines = append(lines, string(line))
-	}
-
-	return lines, nil
+	return reportLines(r.Stdout), nil
 }
 
 // Popup waits for tmux's popup command queue to resume (normally dismissal).
@@ -1320,12 +1310,7 @@ func (s *Server) PromptHistory(ctx context.Context, promptType string) ([]string
 		return nil, opError("Server.PromptHistory", err)
 	}
 
-	var lines []string
-	for line := range bytes.SplitSeq(bytes.TrimSuffix(r.Stdout, []byte{'\n'}), []byte{'\n'}) {
-		lines = append(lines, string(line))
-	}
-
-	return lines, nil
+	return promptHistoryEntries(r.Stdout), nil
 }
 
 // ClearPromptHistory clears the prompt history in tmux (clear-prompt-history).
@@ -1904,6 +1889,33 @@ func formatMenuLabel(item MenuItem) (string, error) {
 	}
 
 	return label, nil
+}
+
+func reportLines(stdout []byte) []string {
+	var lines []string
+
+	for line := range bytes.SplitSeq(stdout, []byte{'\n'}) {
+		if len(line) > 0 {
+			lines = append(lines, string(line))
+		}
+	}
+
+	return lines
+}
+
+func promptHistoryEntries(stdout []byte) []string {
+	var entries []string
+
+	for _, line := range reportLines(stdout) {
+		ordinal, text, ok := strings.Cut(line, ": ")
+		if !ok || ordinal == "" || strings.Trim(ordinal, "0123456789") != "" {
+			continue
+		}
+
+		entries = append(entries, text)
+	}
+
+	return entries
 }
 
 func promptArgs(clientID string, template PromptTemplate, opts PromptOptions) ([]string, error) {
