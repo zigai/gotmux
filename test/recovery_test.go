@@ -205,6 +205,14 @@ func startReplacementDaemon(
 				!errors.Is(err, tmux.ErrNoServer) {
 				t.Errorf("kill Server B: %v", err)
 			}
+
+			for cleanupCtx.Err() == nil {
+				if _, probeErr := server.Probe(cleanupCtx); errors.Is(probeErr, tmux.ErrNoServer) {
+					break
+				}
+
+				time.Sleep(10 * time.Millisecond)
+			}
 		})
 	}
 
