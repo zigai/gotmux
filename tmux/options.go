@@ -240,20 +240,24 @@ func (t optionTarget) readScalar(
 		return Value[string]{}, err
 	}
 
-	if len(r.Stdout) == 0 {
+	return decodeScalarOption(label, name, r.Stdout)
+}
+
+func decodeScalarOption(label string, name string, data []byte) (Value[string], error) {
+	if len(data) == 0 {
 		return UnavailableValue[string](), nil
 	}
 
-	if r.Stdout[len(r.Stdout)-1] != '\n' {
+	if data[len(data)-1] != '\n' {
 		return Value[string]{}, afterError(label, decodeError("option", name, ErrProtocol))
 	}
 
 	indexed := strings.HasSuffix(name, "]")
-	if !indexed && bytes.HasPrefix(r.Stdout, []byte(name+"[")) {
+	if !indexed && bytes.HasPrefix(data, []byte(name+"[")) {
 		return Value[string]{}, invalid("array option; use Array")
 	}
 
-	words, err := wire.ParseWords(string(r.Stdout[:len(r.Stdout)-1]))
+	words, err := wire.ParseWords(string(data[:len(data)-1]))
 	if err != nil {
 		return Value[string]{}, afterError(label, decodeError("option", name, err))
 	}

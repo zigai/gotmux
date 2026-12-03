@@ -102,3 +102,106 @@ func TestReadRejectsEmptyRequest(t *testing.T) {
 		t.Fatalf("err = %v, want invalid argument", err)
 	}
 }
+
+func TestDecodeReadWithOptions(t *testing.T) {
+	s := localServer(t)
+	listReqs := readFixtureRequests(t, ObjectKindSession)
+	optReqs := []optionReadRequest{
+		{
+			scope: ScopeServer,
+			name:  "@a",
+			node:  leaf(command("show-options", "-s", "-q", "--", "@a")),
+		},
+		{
+			scope: ScopeGlobalSession,
+			name:  "@b",
+			node:  leaf(command("show-options", "-g", "-q", "--", "@b")),
+		},
+		{
+			scope: ScopeGlobalSession,
+			name:  "@c",
+			node:  leaf(command("show-options", "-g", "-q", "--", "@c")),
+		},
+	}
+
+	t.Run("lists plus mixed set, empty, and unset options", func(t *testing.T) {
+		data := readFixtureOutput(
+			s,
+			readFixtureRow(listReqs[0]),
+			readFixtureBoundary,
+			"@a \"hello world\"\n",
+			readFixtureBoundary,
+			"",
+			readFixtureBoundary,
+			"@c \"\"\n",
+		)
+
+		info, rows, vals, err := s.decodeReadWithOptions(
+			"Server.Read",
+			data,
+			true,
+			listReqs,
+			optReqs,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if !info.Identity.sameDaemon(fixtureIdentity(s)) {
+			t.Fatalf("identity = %+v, want fixture daemon", info.Identity)
+		}
+
+		if len(rows) != 1 || len(rows[0]) != 1 {
+			t.Fatalf("rows = %+v, want 1 row", rows)
+		}
+
+		if got, ok := vals[0].Get(); !ok || got != "hello world" {
+			t.Fatalf("@a = (%q, %v), want (hello world, true)", got, ok)
+		}
+
+		if _, ok := vals[1].Get(); ok {
+			t.Fatalf("@b should be unavailable")
+		}
+
+		if got, ok := vals[2].Get(); !ok || got != "" {
+			t.Fatalf("@c = (%q, %v), want (\"\", true)", got, ok)
+		}
+	})
+
+	t.Run("options only", func(t *testing.T) {
+		data := readFixtureOutput(
+			s,
+			"@a \"val\"\n",
+			readFixtureBoundary,
+			"@b \"{\\\"x\\\":1}\"\n",
+			readFixtureBoundary,
+			"",
+		)
+
+		_, rows, vals, err := s.decodeReadWithOptions("Server.Read", data, true, nil, optReqs)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if len(rows) != 0 {
+			t.Fatalf("rows = %+v, want empty", rows)
+		}
+
+		if got, ok := vals[1].Get(); !ok || got != `{"x":1}` {
+			t.Fatalf("@b = (%q, %v), want json", got, ok)
+		}
+
+		if _, ok := vals[2].Get(); ok {
+			t.Fatalf("@c should be unavailable")
+		}
+	})
+
+	t.Run("rejects invalid user option names", func(t *testing.T) {
+		_, err := s.Read(t.Context(), ReadRequest{
+			GlobalSessionOptions: []string{"status"},
+		})
+		if !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("err = %v, want ErrInvalidArgument", err)
+		}
+	})
+}
