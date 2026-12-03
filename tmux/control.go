@@ -980,11 +980,7 @@ func (c *Connection) startWorkers(connCtx context.Context, nonce string) {
 	})
 	c.work.Go(func() {
 		waitErr := c.cmd.Wait()
-		if c.closedError() == nil {
-			c.stop(errors.Join(ErrClosed, waitErr), false)
-			return
-		}
-
+		c.stop(errors.Join(ErrClosed, waitErr), false)
 		c.reportExit(waitErr)
 	})
 	c.work.Go(func() { c.dispatch(connCtx, nonce) })
