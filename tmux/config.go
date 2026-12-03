@@ -173,36 +173,37 @@ func parseEnvList(env []string) (map[string]string, error) {
 }
 
 func replaceEnv(env []string, key string, value string) []string {
-	out := append([]string{}, env...)
-	for i, e := range out {
-		if strings.HasPrefix(e, key+"=") {
-			out[i] = key + "=" + value
-			return out
+	prefix := key + "="
+	for i, e := range env {
+		if strings.HasPrefix(e, prefix) {
+			env[i] = prefix + value
+			return env
 		}
 	}
 
-	return append(out, key+"="+value)
+	return append(env, prefix+value)
+}
+
+func checkExecutable(p string, dir string) (string, error) {
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(dir, p)
+	}
+
+	st, err := os.Stat(p)
+	if err != nil {
+		return "", fmt.Errorf("stat binary: %w", err)
+	}
+
+	if st.IsDir() || st.Mode()&0o111 == 0 {
+		return "", os.ErrPermission
+	}
+
+	return p, nil
 }
 
 func lookPath(name string, path string, dir string) (string, error) {
-	check := func(p string) (string, error) {
-		if !filepath.IsAbs(p) {
-			p = filepath.Join(dir, p)
-		}
-
-		st, err := os.Stat(p)
-		if err != nil {
-			return "", fmt.Errorf("stat binary: %w", err)
-		}
-
-		if st.IsDir() || st.Mode()&0o111 == 0 {
-			return "", os.ErrPermission
-		}
-
-		return p, nil
-	}
 	if strings.ContainsAny(name, "/\\") {
-		return check(name)
+		return checkExecutable(name, dir)
 	}
 
 	for _, p := range filepath.SplitList(path) {
@@ -210,7 +211,7 @@ func lookPath(name string, path string, dir string) (string, error) {
 			p = dir
 		}
 
-		if r, err := check(filepath.Join(p, name)); err == nil {
+		if r, err := checkExecutable(filepath.Join(p, name), dir); err == nil {
 			return r, nil
 		}
 	}

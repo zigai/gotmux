@@ -162,18 +162,18 @@ func (s *Server) CurrentFrom(ctx context.Context, vars TmuxVars) (CurrentInfo, e
 		return CurrentInfo{}, opError("Server.CurrentFrom", ErrInvalidHandle)
 	}
 
-	snap, err := s.Snapshot(ctx)
+	res, err := s.Read(ctx, currentReadRequest(hints))
 	if err != nil {
 		return CurrentInfo{}, opError("Server.CurrentFrom", err)
 	}
 
-	if hints.PID != snap.Identity.PID {
+	if hints.PID != res.Server.Identity.PID {
 		return CurrentInfo{}, opError("Server.CurrentFrom", ErrServerChanged)
 	}
 
 	paneID, ok := hints.PaneID.Get()
 	if !ok {
-		info, err := resolveActiveContext(snap, hints)
+		info, err := resolveActiveContext(res, hints)
 		if err != nil {
 			return CurrentInfo{}, opError("Server.CurrentFrom", err)
 		}
@@ -181,12 +181,47 @@ func (s *Server) CurrentFrom(ctx context.Context, vars TmuxVars) (CurrentInfo, e
 		return info, nil
 	}
 
-	info, err := resolvePaneContext(snap, paneID)
+	info, err := resolvePaneContext(res, paneID)
 	if err != nil {
 		return CurrentInfo{}, opError("Server.CurrentFrom", err)
 	}
 
 	return info, nil
+}
+
+func currentReadRequest(hints TmuxVarsInfo) ReadRequest {
+	if paneID, ok := hints.PaneID.Get(); ok {
+		paneMatch := eqFormat("pane_id", string(paneID))
+		windowMatch := "#{P:#{?" + paneMatch + ",1,}}"
+		sessionMatch := "#{W:" + windowMatch + "}"
+
+		return ReadRequest{
+			Sessions: PresentValue(QueryOptions{Filter: Format(sessionMatch)}),
+			Windows:  PresentValue(QueryOptions{Filter: Format(windowMatch)}),
+			Panes:    PresentValue(QueryOptions{Filter: Format(paneMatch)}),
+		}
+	}
+
+	if hints.SessionID.Valid() {
+		sessMatch := eqFormat("session_id", string(hints.SessionID))
+		activeWin := andFormat(sessMatch, "#{window_active}")
+
+		return ReadRequest{
+			Sessions: PresentValue(QueryOptions{Filter: Format(sessMatch)}),
+			Windows:  PresentValue(QueryOptions{Filter: Format(activeWin)}),
+			Panes: PresentValue(
+				QueryOptions{Filter: Format(andFormat(activeWin, "#{pane_active}"))},
+			),
+		}
+	}
+
+	return ReadRequest{
+		Sessions: PresentValue(QueryOptions{}),
+		Windows:  PresentValue(QueryOptions{Filter: Format("#{window_active}")}),
+		Panes: PresentValue(
+			QueryOptions{Filter: Format(andFormat("#{window_active}", "#{pane_active}"))},
+		),
+	}
 }
 
 func isNumeric(s string) bool {
@@ -241,19 +276,19 @@ func parseTmux2Part(raw string, start int, end int) (string, int, error) {
 	return sock, p, nil
 }
 
-func resolvePaneContext(snap Snapshot, paneID PaneID) (CurrentInfo, error) {
-	p, ok := snap.Pane(paneID)
+func resolvePaneContext(res ReadResult, paneID PaneID) (CurrentInfo, error) {
+	p, ok := lookupPaneByID(res.Panes, paneID)
 	if !ok {
 		return CurrentInfo{}, ErrNotFound
 	}
 
-	w, ok := snap.Window(p.WindowID)
+	w, ok := lookupWindowByID(res.Windows, p.WindowID)
 	if !ok {
 		return CurrentInfo{}, ErrInconsistent
 	}
 
 	out := CurrentInfo{
-		Identity: snap.Identity,
+		Identity: res.Server.Identity,
 		Pane:     p,
 		Window:   w,
 		Session:  UnavailableValue[SessionInfo](),
@@ -262,7 +297,8 @@ func resolvePaneContext(snap Snapshot, paneID PaneID) (CurrentInfo, error) {
 	}
 
 	var links []WindowLinkInfo
-	for _, l := range snap.links {
+
+	for _, l := range res.Links {
 		if l.WindowID == w.ID {
 			links = append(links, l)
 		}
@@ -271,7 +307,7 @@ func resolvePaneContext(snap Snapshot, paneID PaneID) (CurrentInfo, error) {
 	if len(links) == 1 {
 		out.Link = PresentValue(links[0])
 
-		session, ok := snap.Session(links[0].SessionID)
+		session, ok := lookupSessionByID(res.Sessions, links[0].SessionID)
 		if !ok {
 			return CurrentInfo{}, ErrInconsistent
 		}
@@ -282,16 +318,16 @@ func resolvePaneContext(snap Snapshot, paneID PaneID) (CurrentInfo, error) {
 	return out, nil
 }
 
-func resolveActiveContext(snap Snapshot, hints TmuxVarsInfo) (CurrentInfo, error) {
+func resolveActiveContext(res ReadResult, hints TmuxVarsInfo) (CurrentInfo, error) {
 	var (
 		targetSession SessionInfo
 		foundSession  bool
 	)
 
 	if hints.SessionID.Valid() {
-		targetSession, foundSession = snap.Session(hints.SessionID)
-	} else if len(snap.sessions) == 1 {
-		targetSession = snap.sessions[0]
+		targetSession, foundSession = lookupSessionByID(res.Sessions, hints.SessionID)
+	} else if len(res.Sessions) == 1 {
+		targetSession = res.Sessions[0]
 		foundSession = true
 	}
 
@@ -299,29 +335,65 @@ func resolveActiveContext(snap Snapshot, hints TmuxVarsInfo) (CurrentInfo, error
 		return CurrentInfo{}, invalid("TMUX_PANE required for verified pane context")
 	}
 
-	activeLink, ok := lookupActiveLink(snap.links, targetSession.ID)
+	activeLink, ok := lookupActiveLink(res.Links, targetSession.ID)
 	if !ok {
 		return CurrentInfo{}, invalid("TMUX_PANE required for verified pane context")
 	}
 
-	w, ok := snap.Window(activeLink.WindowID)
+	w, ok := lookupWindowByID(res.Windows, activeLink.WindowID)
 	if !ok {
 		return CurrentInfo{}, invalid("TMUX_PANE required for verified pane context")
 	}
 
-	activePane, ok := lookupActivePane(snap.panes, w.ID)
+	activePane, ok := lookupActivePane(res.Panes, w.ID)
 	if !ok {
 		return CurrentInfo{}, invalid("TMUX_PANE required for verified pane context")
 	}
 
 	return CurrentInfo{
-		Identity: snap.Identity,
+		Identity: res.Server.Identity,
 		Pane:     activePane,
 		Window:   w,
 		Session:  PresentValue(targetSession),
 		Link:     PresentValue(activeLink),
 		Client:   UnavailableValue[ClientInfo](),
 	}, nil
+}
+
+func lookupSessionByID(sessions []SessionInfo, id SessionID) (SessionInfo, bool) {
+	for _, s := range sessions {
+		if s.ID == id {
+			return s, true
+		}
+	}
+
+	var zero SessionInfo
+
+	return zero, false
+}
+
+func lookupWindowByID(windows []WindowInfo, id WindowID) (WindowInfo, bool) {
+	for _, w := range windows {
+		if w.ID == id {
+			return w, true
+		}
+	}
+
+	var zero WindowInfo
+
+	return zero, false
+}
+
+func lookupPaneByID(panes []PaneInfo, id PaneID) (PaneInfo, bool) {
+	for _, p := range panes {
+		if p.ID == id {
+			return p, true
+		}
+	}
+
+	var zero PaneInfo
+
+	return zero, false
 }
 
 func lookupActiveLink(links []WindowLinkInfo, sessionID SessionID) (WindowLinkInfo, bool) {

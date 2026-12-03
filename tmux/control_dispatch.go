@@ -5,8 +5,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -63,7 +64,9 @@ func (c *Connection) reader() {
 			c.publish(unit.event)
 
 			if unit.event.RawName() == "exit" {
+				c.markSessionExited()
 				c.stop(ErrClosed, false)
+
 				return
 			}
 
@@ -131,6 +134,12 @@ func (c *Connection) collectRequest(
 }
 
 func appendFrameData(dst *[]byte, data []byte, limit int64) bool {
+	if len(*dst) == 0 && int64(len(data)) <= limit {
+		*dst = data
+
+		return true
+	}
+
 	left := limit - int64(len(*dst))
 	if int64(len(data)) > left {
 		if left > 0 {
@@ -235,24 +244,49 @@ func (c *Connection) performStartupHandshake(ctx context.Context, nonce string) 
 }
 
 // verifyStartup binds the connection to the daemon that answered the identity record
-// sent in its attach command.
+// sent in its attach command, and caches the control client's own handle if present.
 func (c *Connection) verifyStartup(stdout []byte) error {
-	rows, err := parseRaw(stdout, schema.Identity, "server")
-	if err != nil {
-		return err
+	values, rest, err := wire.ParseRecordSlice(stdout)
+	if err != nil || len(rest) != 0 {
+		return decodeError("server", "record", wire.ErrRecord)
 	}
 
-	if len(rows) != 1 {
-		return decodeError("server", "record count", wire.ErrRecord)
+	idLen := len(schema.Identity)
+	fullLen := idLen + len(schema.Client)
+
+	if len(values) != idLen && len(values) != fullLen {
+		return decodeError("server", "record", wire.ErrRecord)
 	}
 
-	info, err := c.server.serverInfo(rows[0])
+	info, err := c.server.serverInfoRecord(rawRecord{
+		fields: schema.Identity,
+		values: values[:idLen],
+	})
 	if err != nil {
 		return err
 	}
 
 	c.identity = info.Identity
 	c.info = info
+
+	if len(values) == fullLen {
+		clientRec := rawRecord{
+			fields:   schema.Client,
+			values:   values[idLen:],
+			identity: &c.info,
+		}
+
+		clientInfo, decErr := c.lookupServer().decodeClientRecord(clientRec, &c.identity)
+		if decErr != nil {
+			return decErr
+		}
+
+		c.clientMu.Lock()
+		c.cachedClient = clientInfo.Handle()
+		c.cachedClientInfo = clientInfo
+		c.hasClient = true
+		c.clientMu.Unlock()
+	}
 
 	return nil
 }
@@ -270,25 +304,30 @@ func (c *Connection) drainRequests() {
 	}
 }
 
-func buildRequestWire(r *controlRequest, clientPID int) (string, string, error) {
+func (c *Connection) nextDoneToken() (string, error) {
+	if c.donePrefix == "" {
+		return token("TGO-DONE:")
+	}
+
+	return c.donePrefix + strconv.FormatUint(c.reqSeq.Add(1), 10) + "\n", nil
+}
+
+func (c *Connection) buildRequestWire(r *controlRequest) (string, string, error) {
 	text, err := r.plan.text()
 	if err != nil {
 		return "", "", err
 	}
 
-	nonce, err := token("TGO-DONE:")
+	nonce, err := c.nextDoneToken()
 	if err != nil {
 		return "", "", err
 	}
 
 	// Read-only control clients may run list-clients but not display-message.
-	suffix, _ := emptyPlan(
-		command(
-			"list-clients",
-			"-F", string(bytes.TrimSuffix([]byte(nonce), []byte{'\n'})),
-			"-f", fmt.Sprintf("#{==:#{client_pid},%d}", clientPID),
-		),
-	).text()
+	nonceTrimmed := strings.TrimSuffix(nonce, "\n")
+	pidStr := strconv.Itoa(c.clientPID)
+	suffix := `list-clients "-F" "` + nonceTrimmed + `" "-f" "#{==:#{client_pid},` + pidStr + `}"` + "\n"
+
 	if int64(len(text)+len(suffix)) > r.bytes {
 		return "", "", ErrInputLimit
 	}
@@ -314,7 +353,7 @@ func (c *Connection) dispatchRequest(r *controlRequest) bool {
 		return true
 	}
 
-	payload, nonce, err := buildRequestWire(r, c.clientPID)
+	payload, nonce, err := c.buildRequestWire(r)
 	if err != nil {
 		c.deliver(r, failedResult(), err, EffectNotSent)
 		return true
@@ -393,25 +432,21 @@ func (c *Connection) run(ctx context.Context, op *operation, p plan, n int64) (R
 		return failed(ErrResourceLimit)
 	}
 
-	runCtx, cancel := context.WithCancel(ctx)
+	if err := ctx.Err(); err != nil {
+		return failed(err)
+	}
 
-	go func() {
-		select {
-		case <-c.stopCh:
-			cancel()
-		case <-runCtx.Done():
-		}
-	}()
+	if err := c.closedError(); err != nil {
+		return failed(err)
+	}
 
-	defer cancel()
-
-	if err := c.acquireCapacity(runCtx, n); err != nil {
+	if err := c.acquireCapacity(ctx, n); err != nil {
 		return failed(err)
 	}
 
 	r := &controlRequest{
-		done:     runCtx.Done(),
-		deadline: requestDeadline(runCtx),
+		done:     ctx.Done(),
+		deadline: requestDeadline(ctx),
 		plan:     p,
 		bytes:    n,
 		stdout:   max(op.output, 0),
@@ -488,11 +523,30 @@ func checkDelivered(r *controlRequest) (controlReply, bool) {
 }
 
 func (c *Connection) acquireCapacity(ctx context.Context, n int64) error {
-	if err := c.count.Acquire(ctx, 1); err != nil {
+	if c.count.TryAcquire(1) {
+		if c.bytes.TryAcquire(n) {
+			return nil
+		}
+
+		c.count.Release(1)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	go func() {
+		select {
+		case <-c.stopCh:
+			cancel()
+		case <-runCtx.Done():
+		}
+	}()
+
+	if err := c.count.Acquire(runCtx, 1); err != nil {
 		return errors.Join(err, c.closedError())
 	}
 
-	if err := c.bytes.Acquire(ctx, n); err != nil {
+	if err := c.bytes.Acquire(runCtx, n); err != nil {
 		c.count.Release(1)
 		return errors.Join(err, c.closedError())
 	}

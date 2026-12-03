@@ -4,7 +4,6 @@ import (
 	"context"
 	"time"
 
-	"github.com/zigai/gotmux/internal/schema"
 	"github.com/zigai/gotmux/internal/wire"
 )
 
@@ -117,43 +116,49 @@ func (s *Server) Buffers(ctx context.Context) ([]BufferInfo, error) {
 	}
 	defer op.close()
 
-	info, err := s.verifiedInfo(opCtx, op)
-	if err != nil {
-		return nil, opError("Server.Buffers", err)
-	}
-
-	fields := schema.WithIdentity([]string{"buffer_name", "buffer_size", "buffer_created"})
-
-	r, err := s.execute(
+	info, sections, err := s.readRecords(
 		opCtx,
+		"Server.Buffers",
 		op,
-		recordsPlan(command("list-buffers", "-F", wire.RecordFormat(fields))),
-		newGuard(info.Identity),
-		nil,
+		[]readRequest{bufferListRequest()},
 	)
 	if err != nil {
 		return nil, opError("Server.Buffers", err)
 	}
 
-	rows, err := parseRaw(r.Stdout, fields, "buffer")
+	out, err := s.decodeBuffers("Server.Buffers", sections[0], info.Identity)
 	if err != nil {
-		return nil, afterError("Server.Buffers", err)
+		return nil, err
 	}
 
-	out := []BufferInfo{}
+	return out, nil
+}
 
-	for _, raw := range rows {
-		d, id := s.decoder(raw, "buffer", &info.Identity)
-		name := d.str("buffer_name")
-		size := d.nonnegative("buffer_size")
+func (s *Server) decodeBuffers(
+	label string,
+	rows []rawRecord,
+	expected ServerIdentity,
+) ([]BufferInfo, error) {
+	const (
+		idxBufferName = iota
+		idxBufferSize
+		idxBufferCreated
+	)
+
+	out := make([]BufferInfo, 0, len(rows))
+
+	for _, rec := range rows {
+		d, id := s.decoderForRecord(rec, "buffer", &expected)
+		name := d.at(idxBufferName, "buffer_name")
+		size := d.nonnegativeAt(idxBufferSize, "buffer_size")
 
 		created := UnsupportedValue[time.Time]()
-		if raw["buffer_created"] != "" {
-			created = PresentValue(d.timestamp("buffer_created"))
+		if d.at(idxBufferCreated, "buffer_created") != "" {
+			created = PresentValue(d.timestampAt(idxBufferCreated, "buffer_created"))
 		}
 
 		v := BufferInfo{
-			rawRecord:    rawRecord{raw: raw},
+			rawRecord:    rec,
 			Name:         name,
 			Size:         size,
 			Created:      created,
@@ -167,7 +172,7 @@ func (s *Server) Buffers(ctx context.Context) ([]BufferInfo, error) {
 		}
 
 		if d.err != nil {
-			return nil, afterError("Server.Buffers", d.err)
+			return nil, afterError(label, d.err)
 		}
 
 		out = append(out, v)
@@ -202,19 +207,18 @@ func (s *Server) bufferOperation(
 		return failedResult(), opError(label, ErrInputLimit)
 	}
 
-	info, err := s.verifiedInfo(opCtx, op)
-	if err != nil {
-		return failedResult(), opError(label, err)
-	}
-
 	p := emptyPlan(command(name, args...))
 
 	var g *guard
 
 	if output {
+		if _, err := s.verifiedInfo(opCtx, op); err != nil {
+			return failedResult(), opError(label, err)
+		}
+
 		p.mode = replyRaw
 	} else {
-		g = newGuard(info.Identity)
+		g = s.serverGuard()
 	}
 
 	r, err := s.execute(opCtx, op, p, g, input)

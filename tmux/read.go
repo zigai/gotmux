@@ -3,6 +3,7 @@ package tmux
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"time"
 
@@ -12,41 +13,90 @@ import (
 
 // readBoundary separates request outputs; every request selects at least one field, so a zero-field record cannot be
 // a row.
-const readBoundary = "TGO1:0:"
+const (
+	readBoundary            = "TGO1:0:"
+	readSectionMarkerPrefix = "TGO-SEC-1:"
+)
 
-// ReadRequest selects the server-wide lists and scalar user options returned by [Server.Read].
-// Each present list entry is queried with its own [QueryOptions]; absent entries are not queried.
-// Requests that include user options require subprocess transport because show-options output is
-// raw text rather than record-framed.
-//
-//exhaustruct:optional
-type ReadRequest struct {
-	Sessions             Value[QueryOptions]
-	Windows              Value[QueryOptions]
-	Panes                Value[QueryOptions]
-	Clients              Value[QueryOptions]
-	ServerUserOptions    []string
-	GlobalSessionOptions []string
-}
+type (
+	// OptionReadRequest requests one scalar option (native or @user) in a [Server.Read] call.
+	// Set Scope to [ScopeServer], [ScopeGlobalSession], or [ScopeGlobalWindow] without a handle,
+	// or supply Session, Window, or Pane for a handle-scoped option.
+	//
+	//exhaustruct:optional
+	OptionReadRequest struct {
+		Scope   Scope
+		Session Session
+		Window  Window
+		Pane    Pane
+		Name    string
+	}
 
-// ReadResult holds the lists and user options returned by [Server.Read], all answered by the daemon
-// in Server.
-type ReadResult struct {
-	Server               ServerInfo
-	Sessions             []SessionInfo
-	Windows              []WindowInfo
-	Links                []WindowLinkInfo
-	Panes                []PaneInfo
-	Clients              []ClientInfo
-	ServerUserOptions    map[string]Value[string]
-	GlobalSessionOptions map[string]Value[string]
-}
+	// OptionListRequest requests all options in one scope in a [Server.Read] call.
+	// Set Scope to [ScopeServer], [ScopeGlobalSession], or [ScopeGlobalWindow] without a handle,
+	// or supply Session, Window, or Pane for a handle-scoped option list.
+	//
+	//exhaustruct:optional
+	OptionListRequest struct {
+		Scope   Scope
+		Session Session
+		Window  Window
+		Pane    Pane
+		Options ListOptionOptions
+	}
 
-type optionReadRequest struct {
-	scope Scope
-	name  string
-	node  wireNode
-}
+	// EnvironmentReadRequest requests all environment entries in a server or session scope
+	// in a [Server.Read] call. When Session is valid, that session's environment is queried;
+	// otherwise the global server environment is queried.
+	//
+	//exhaustruct:optional
+	EnvironmentReadRequest struct {
+		Scope   Scope
+		Session Session
+		Options ListEnvironmentOptions
+	}
+
+	// ReadRequest selects the server-wide lists, projected record queries, options, and
+	// environments returned by [Server.Read]. Each present list entry is queried with its own
+	// [QueryOptions]; absent entries are not queried.
+	//
+	// Requests containing only Sessions, Windows, Panes, Clients, Buffers, and Records are
+	// record-framed and work on both subprocess and control transports. Requests that include
+	// options or environments require subprocess transport.
+	//
+	//exhaustruct:optional
+	ReadRequest struct {
+		Sessions             Value[QueryOptions]
+		Windows              Value[QueryOptions]
+		Panes                Value[QueryOptions]
+		Clients              Value[QueryOptions]
+		Buffers              bool
+		Records              []RecordQuery
+		ServerUserOptions    []string
+		GlobalSessionOptions []string
+		Options              []OptionReadRequest
+		OptionLists          []OptionListRequest
+		Environments         []EnvironmentReadRequest
+	}
+
+	// ReadResult holds the lists, projected records, options, and environments returned by
+	// [Server.Read], all answered by the daemon in Server.
+	ReadResult struct {
+		Server               ServerInfo
+		Sessions             []SessionInfo
+		Windows              []WindowInfo
+		Links                []WindowLinkInfo
+		Panes                []PaneInfo
+		Clients              []ClientInfo
+		Buffers              []BufferInfo
+		Records              []RecordSet
+		ServerUserOptions    map[string]Value[string]
+		GlobalSessionOptions map[string]Value[string]
+		Options              []OptionValue[string]
+		OptionLists          [][]OptionEntry
+		Environments         [][]EnvironmentEntry
+	}
+)
 
 type readRequest struct {
 	kind   ObjectKind
@@ -54,6 +104,10 @@ type readRequest struct {
 	node   wireNode
 	//exhaustruct:optional
 	omitsIdentity bool
+	//exhaustruct:optional
+	isBuffers bool
+	//exhaustruct:optional
+	recordIdx int
 }
 
 func listRequest(
@@ -78,8 +132,22 @@ func serverListRequest(kind ObjectKind, opts QueryOptions) (readRequest, error) 
 
 	req, err := listFields(kind, fields[len(schema.Identity):], opts.Filter, "")
 	req.omitsIdentity = true
+	req.recordIdx = -1
 
 	return req, err
+}
+
+func bufferListRequest() readRequest {
+	fields := []string{"buffer_name", "buffer_size", "buffer_created"}
+
+	return readRequest{
+		kind:          "buffer",
+		fields:        fields,
+		node:          leaf(command("list-buffers", "-F", wire.RecordFormat(fields))),
+		omitsIdentity: true,
+		isBuffers:     true,
+		recordIdx:     -1,
+	}
 }
 
 func recordQueryRequest(query RecordQuery) (readRequest, error) {
@@ -92,7 +160,10 @@ func recordQueryRequest(query RecordQuery) (readRequest, error) {
 		return readRequest{}, invalid("field count")
 	}
 
-	return listFields(query.Kind, fields, query.Filter, "")
+	req, err := listFields(query.Kind, fields, query.Filter, "")
+	req.recordIdx = -1
+
+	return req, err
 }
 
 func listFields(
@@ -123,7 +194,12 @@ func listFields(
 
 	args = append(args, "-F", wire.RecordFormat(fields))
 
-	return readRequest{kind: kind, fields: fields, node: leaf(command(name, args...))}, nil
+	return readRequest{
+		kind:      kind,
+		fields:    fields,
+		node:      leaf(command(name, args...)),
+		recordIdx: -1,
+	}, nil
 }
 
 func inspectRequest(kind ObjectKind, target string, opts QueryOptions) (readRequest, error) {
@@ -138,7 +214,7 @@ func inspectRequest(kind ObjectKind, target string, opts QueryOptions) (readRequ
 		c = command("list-clients", "-f", clientFilter(target), "-F", wire.RecordFormat(fields))
 	}
 
-	return readRequest{kind: kind, fields: fields, node: leaf(c)}, nil
+	return readRequest{kind: kind, fields: fields, node: leaf(c), recordIdx: -1}, nil
 }
 
 func identityNode() wireNode {
@@ -153,23 +229,33 @@ func (s *Server) readRecords(
 	label string,
 	op *operation,
 	requests []readRequest,
-) (ServerInfo, [][]map[string]string, error) {
-	info, rows, _, err := s.readRecordsWithOptions(ctx, label, op, requests, nil)
+) (ServerInfo, [][]rawRecord, error) {
+	info, rows, _, err := s.readRecordsWithSections(
+		ctx,
+		label,
+		op,
+		requests,
+		nil,
+		readBoundary,
+		nil,
+	)
 
 	return info, rows, err
 }
 
-func (s *Server) readRecordsWithOptions(
+func (s *Server) readRecordsWithSections(
 	ctx context.Context,
 	label string,
 	op *operation,
 	requests []readRequest,
-	options []optionReadRequest,
-) (ServerInfo, [][]map[string]string, []Value[string], error) {
-	probed := s.conn == nil
-	p := buildReadPlan(probed, requests, options)
+	rawSections []rawSection,
+	rawBoundary string,
+	g *guard,
+) (ServerInfo, [][]rawRecord, [][]byte, error) {
+	probed := s.conn == nil && s.lifetime == nil
+	p := buildReadPlanSections(probed, requests, rawSections, rawBoundary)
 
-	r, err := s.execute(ctx, op, p, nil, nil)
+	r, err := s.execute(ctx, op, p, g, nil)
 	if err != nil {
 		if probed && !bytes.HasPrefix(r.Stdout, []byte(wire.RecordPrefix)) {
 			return ServerInfo{}, nil, nil, &discoveryError{Err: err}
@@ -178,9 +264,15 @@ func (s *Server) readRecordsWithOptions(
 		return ServerInfo{}, nil, nil, err
 	}
 
-	info, rows, optVals, err := s.decodeReadWithOptions(label, r.Stdout, probed, requests, options)
+	info, rows, chunks, err := s.decodeReadWithSections(
+		r.Stdout,
+		probed,
+		requests,
+		len(rawSections),
+		rawBoundary,
+	)
 	if err == nil {
-		return info, rows, optVals, nil
+		return info, rows, chunks, nil
 	}
 
 	if !errors.Is(err, wire.ErrRecord) {
@@ -189,29 +281,34 @@ func (s *Server) readRecordsWithOptions(
 
 	time.Sleep(retryBackoff)
 
-	retried, retryErr := s.execute(ctx, op, p, nil, nil)
+	retried, retryErr := s.execute(ctx, op, p, g, nil)
 	if retryErr != nil {
 		return ServerInfo{}, nil, nil, readError(label, err)
 	}
 
-	retriedInfo, retriedRows, retriedOpts, decodeErr := s.decodeReadWithOptions(
-		label,
+	retriedInfo, retriedRows, retriedChunks, decodeErr := s.decodeReadWithSections(
 		retried.Stdout,
 		probed,
 		requests,
-		options,
+		len(rawSections),
+		rawBoundary,
 	)
 	if decodeErr != nil {
 		return ServerInfo{}, nil, nil, readError(label, err)
 	}
 
-	return retriedInfo, retriedRows, retriedOpts, nil
+	return retriedInfo, retriedRows, retriedChunks, nil
 }
 
-func buildReadPlan(probed bool, requests []readRequest, options []optionReadRequest) plan {
-	total := len(requests) + len(options)
-
+func buildReadPlanSections(
+	probed bool,
+	requests []readRequest,
+	rawSections []rawSection,
+	rawBoundary string,
+) plan {
+	total := len(requests) + len(rawSections)
 	nodes := make([]wireNode, 0, 2*total+1)
+
 	if probed {
 		nodes = append(nodes, identityNode())
 	}
@@ -226,17 +323,19 @@ func buildReadPlan(probed bool, requests []readRequest, options []optionReadRequ
 		section++
 	}
 
-	for _, opt := range options {
-		if section > 0 {
+	for i, raw := range rawSections {
+		switch {
+		case i == 0 && len(requests) > 0:
 			nodes = append(nodes, leaf(command("display-message", "-p", readBoundary)))
+		case i > 0:
+			nodes = append(nodes, leaf(command("display-message", "-p", rawBoundary)))
 		}
 
-		nodes = append(nodes, opt.node)
-		section++
+		nodes = append(nodes, raw.node)
 	}
 
 	mode := replyRecords
-	if len(options) > 0 {
+	if len(rawSections) > 0 {
 		mode = replyRaw
 	}
 
@@ -255,147 +354,154 @@ func (s *Server) decodeRead(
 	data []byte,
 	probed bool,
 	requests []readRequest,
-) (ServerInfo, [][]map[string]string, error) {
-	info, rows, _, err := s.decodeReadWithOptions("Server.Read", data, probed, requests, nil)
+) (ServerInfo, [][]rawRecord, error) {
+	info, rows, _, err := s.decodeReadWithSections(data, probed, requests, 0, readBoundary)
 
 	return info, rows, err
 }
 
-func (s *Server) decodeReadWithOptions(
-	label string,
+func (s *Server) decodeReadWithSections(
 	data []byte,
 	probed bool,
 	requests []readRequest,
-	options []optionReadRequest,
-) (ServerInfo, [][]map[string]string, []Value[string], error) {
-	reader := bytes.NewReader(data)
-
-	info, err := s.decodeReadIdentity(reader, probed)
+	rawCount int,
+	rawBoundary string,
+) (ServerInfo, [][]rawRecord, [][]byte, error) {
+	info, rest, err := s.decodeReadIdentity(data, probed)
 	if err != nil {
 		return ServerInfo{}, nil, nil, err
 	}
 
-	out, err := decodeReadListSections(reader, info, requests, len(options) > 0)
+	out, rest, err := decodeReadListSections(rest, &info, requests, rawCount > 0)
 	if err != nil {
 		return ServerInfo{}, nil, nil, err
 	}
 
-	if len(options) == 0 {
+	if rawCount == 0 {
 		return info, out, nil, nil
 	}
 
-	remaining := data[len(data)-reader.Len():]
-
-	values, err := decodeReadOptionSections(label, remaining, options)
-	if err != nil {
-		return ServerInfo{}, nil, nil, err
+	chunks, ok := splitLineBoundary(rest, rawBoundary, rawCount)
+	if !ok {
+		return ServerInfo{}, nil, nil, decodeError("read", "boundary", wire.ErrRecord)
 	}
 
-	return info, out, values, nil
+	return info, out, chunks, nil
 }
 
-func (s *Server) decodeReadIdentity(reader *bytes.Reader, probed bool) (ServerInfo, error) {
+func (s *Server) decodeReadIdentity(data []byte, probed bool) (ServerInfo, []byte, error) {
 	if !probed {
-		return s.conn.verified(), nil
+		if s.lifetime != nil {
+			return s.lifetime.verified(), data, nil
+		}
+
+		return s.conn.verified(), data, nil
 	}
 
-	values, err := wire.ReadRecordFields(reader, int64(reader.Len()))
+	values, rest, err := wire.ParseRecordSlice(data)
 	if err != nil || len(values) != len(schema.Identity) {
-		return ServerInfo{}, &discoveryError{
+		return ServerInfo{}, nil, &discoveryError{
 			Err: decodeError("server", "record", wire.ErrRecord),
 		}
 	}
 
-	info, err := s.serverInfo(recordMap(schema.Identity, values))
+	info, err := s.serverInfoRecord(rawRecord{fields: schema.Identity, values: values})
 	if err != nil {
-		return ServerInfo{}, &discoveryError{Err: err}
+		return ServerInfo{}, nil, &discoveryError{Err: err}
 	}
 
-	return info, nil
+	return info, rest, nil
 }
 
 func decodeReadListSections(
-	reader *bytes.Reader,
-	info ServerInfo,
+	data []byte,
+	info *ServerInfo,
 	requests []readRequest,
-	hasOptions bool,
-) ([][]map[string]string, error) {
+	hasRaw bool,
+) ([][]rawRecord, []byte, error) {
 	if len(requests) == 0 {
-		return nil, nil
+		return nil, data, nil
 	}
 
-	out := make([][]map[string]string, len(requests))
+	out := make([][]rawRecord, len(requests))
 	current := 0
+	rest := data
 
-	for reader.Len() > 0 {
-		values, err := wire.ReadRecordFields(reader, int64(reader.Len()))
+	for len(rest) > 0 {
+		values, tail, err := wire.ParseRecordSlice(rest)
 		if err != nil {
-			return nil, decodeError(string(requests[current].kind), "record", err)
+			return nil, nil, decodeError(string(requests[current].kind), "record", err)
 		}
+
+		rest = tail
 
 		if len(values) == 0 {
 			current++
 			if current == len(requests) {
-				if hasOptions {
-					return out, nil
+				if hasRaw {
+					return out, rest, nil
 				}
 
-				return nil, decodeError("read", "boundary", wire.ErrRecord)
+				return nil, nil, decodeError("read", "boundary", wire.ErrRecord)
 			}
 
 			continue
 		}
 
-		if len(values) != len(requests[current].fields) {
-			return nil, decodeError(
-				string(requests[current].kind),
-				"record",
-				wire.ErrRecord,
-			)
+		req := requests[current]
+		if len(values) != len(req.fields) {
+			return nil, nil, decodeError(string(req.kind), "record", wire.ErrRecord)
 		}
 
-		out[current] = append(out[current], requests[current].row(values, info))
+		rec := rawRecord{fields: req.fields, values: values}
+		if req.omitsIdentity {
+			rec.identity = info
+		}
+
+		out[current] = append(out[current], rec)
 	}
 
-	if hasOptions || current != len(requests)-1 {
-		return nil, decodeError("read", "boundary", wire.ErrRecord)
+	if hasRaw || current != len(requests)-1 {
+		return nil, nil, decodeError("read", "boundary", wire.ErrRecord)
 	}
 
-	return out, nil
+	return out, rest, nil
 }
 
-func decodeReadOptionSections(
-	label string,
-	data []byte,
-	options []optionReadRequest,
-) ([]Value[string], error) {
-	chunks := bytes.Split(data, []byte(readBoundary+"\n"))
-	if len(chunks) != len(options) {
-		return nil, decodeError("read", "boundary", wire.ErrRecord)
-	}
-
-	values := make([]Value[string], len(options))
-	for i, opt := range options {
-		val, err := decodeScalarOption(label, opt.name, chunks[i])
-		if err != nil {
-			return nil, err
-		}
-
-		values[i] = val
-	}
-
-	return values, nil
+func splitBoundarySections(data []byte, count int) ([][]byte, bool) {
+	return splitLineBoundary(data, readBoundary, count)
 }
 
-func (r readRequest) row(values []string, info ServerInfo) map[string]string {
-	row := recordMap(r.fields, values)
-	if r.omitsIdentity {
-		for _, f := range schema.Identity {
-			row[f] = info.raw[f]
+func splitLineBoundary(data []byte, boundary string, count int) ([][]byte, bool) {
+	sections := make([][]byte, 0, count)
+	boundaryLine := []byte(boundary)
+	start := 0
+	pos := 0
+
+	for pos < len(data) {
+		nl := bytes.IndexByte(data[pos:], '\n')
+		if nl < 0 {
+			break
 		}
+
+		lineEnd := pos + nl
+		if bytes.Equal(data[pos:lineEnd], boundaryLine) {
+			sections = append(sections, data[start:pos])
+			pos = lineEnd + 1
+			start = pos
+
+			continue
+		}
+
+		pos = lineEnd + 1
 	}
 
-	return row
+	sections = append(sections, data[start:])
+	if len(sections) != count {
+		return nil, false
+	}
+
+	return sections, true
 }
 
 func recordMap(fields []string, values []string) map[string]string {
@@ -407,8 +513,8 @@ func recordMap(fields []string, values []string) map[string]string {
 	return m
 }
 
-func (s *Server) serverInfo(raw map[string]string) (ServerInfo, error) {
-	d := &recordDecoder{kind: "server", raw: raw}
+func (s *Server) serverInfoRecord(rec rawRecord) (ServerInfo, error) {
+	d := &recordDecoder{kind: "server", record: rec, offset: 0}
 	id := s.decodeIdentity(d)
 
 	if s.bound != nil && s.bound.valid() && d.err == nil && !id.sameDaemon(*s.bound) {
@@ -424,12 +530,16 @@ func (s *Server) serverInfo(raw map[string]string) (ServerInfo, error) {
 		return ServerInfo{}, err
 	}
 
-	return ServerInfo{rawRecord: rawRecord{raw: raw}, Identity: id, Version: v}, nil
+	return ServerInfo{rawRecord: rec, Identity: id, Version: v}, nil
 }
 
 // verifiedInfo returns the daemon identity a control connection established at attach,
 // or probes the daemon over a fresh subprocess.
 func (s *Server) verifiedInfo(ctx context.Context, op *operation) (ServerInfo, error) {
+	if s.lifetime != nil {
+		return s.lifetime.verified(), nil
+	}
+
 	if s.conn != nil {
 		return s.conn.verified(), nil
 	}
@@ -437,10 +547,10 @@ func (s *Server) verifiedInfo(ctx context.Context, op *operation) (ServerInfo, e
 	return s.probe(ctx, op)
 }
 
-// Read queries the requested lists in one tmux command list: one subprocess, or one
-// request on a control connection. tmux runs the list without interleaving other
-// clients' commands, so all lists observe the same daemon state. If any list fails,
-// tmux skips the rest and Read returns the error without partial results.
+// Read queries the requested lists, projected records, options, and environments in as few
+// tmux command lists as the command size limit allows (typically one subprocess or one
+// control-mode request). All sections observe the same verified daemon. If any section fails,
+// Read returns the error without partial results.
 func (s *Server) Read(ctx context.Context, request ReadRequest) (ReadResult, error) {
 	const label = "Server.Read"
 
@@ -461,161 +571,59 @@ func (s *Server) readLists(
 	op *operation,
 	request ReadRequest,
 ) (ReadResult, error) {
-	requests, options, err := request.parts()
+	requests, rawSections, g, err := s.buildReadParts(request)
 	if err != nil {
 		return ReadResult{}, err
 	}
 
-	info, rows, optVals, err := s.readRecordsWithOptions(ctx, label, op, requests, options)
+	rawBoundary := readBoundary
+	if len(request.Environments) > 0 {
+		rawBoundary = readSectionMarkerPrefix + rand.Text()
+	}
+
+	planChunks, err := s.splitReadChunks(requests, rawSections, rawBoundary, g)
 	if err != nil {
 		return ReadResult{}, err
 	}
 
-	return s.decodeReadResult(label, info, requests, rows, options, optVals)
-}
-
-func (r ReadRequest) parts() ([]readRequest, []optionReadRequest, error) {
-	selected := []struct {
-		kind ObjectKind
-		opts Value[QueryOptions]
-	}{
-		{ObjectKindSession, r.Sessions},
-		{ObjectKindWindow, r.Windows},
-		{ObjectKindPane, r.Panes},
-		{ObjectKindClient, r.Clients},
-	}
-
-	var requests []readRequest
-
-	for _, entry := range selected {
-		opts, ok := entry.opts.Get()
-		if !ok {
-			continue
-		}
-
-		req, err := serverListRequest(entry.kind, opts)
-		if err != nil {
-			return nil, nil, err
-		}
-
-		requests = append(requests, req)
-	}
-
-	options, err := appendOptionReadRequests(nil, ScopeServer, "-s", r.ServerUserOptions)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	options, err = appendOptionReadRequests(
-		options,
-		ScopeGlobalSession,
-		"-g",
-		r.GlobalSessionOptions,
+	info, rows, chunks, err := s.readRecordsWithSections(
+		ctx,
+		label,
+		op,
+		planChunks.firstRequests,
+		planChunks.firstRaw,
+		rawBoundary,
+		g,
 	)
 	if err != nil {
-		return nil, nil, err
+		return ReadResult{}, err
 	}
 
-	if len(requests) == 0 && len(options) == 0 {
-		return nil, nil, invalid("read request")
+	for _, extraReqChunk := range planChunks.extraRequests {
+		extraRows, chunkErr := s.runRecordReadChunk(ctx, label, op, extraReqChunk, info)
+		if chunkErr != nil {
+			return ReadResult{}, chunkErr
+		}
+
+		rows = append(rows, extraRows...)
 	}
 
-	return requests, options, nil
+	for _, extraChunk := range planChunks.extraRaw {
+		extraChunks, chunkErr := s.runRawReadChunk(ctx, op, extraChunk, rawBoundary, info.Identity)
+		if chunkErr != nil {
+			return ReadResult{}, chunkErr
+		}
+
+		chunks = append(chunks, extraChunks...)
+	}
+
+	return s.decodeReadResult(label, info, request, requests, rows, rawSections, chunks)
 }
 
-func appendOptionReadRequests(
-	dst []optionReadRequest,
-	scope Scope,
-	scopeFlag string,
-	names []string,
-) ([]optionReadRequest, error) {
-	seen := make(map[string]bool, len(names))
-
-	for _, name := range names {
-		if !scalarUserOptionName(name) {
-			return nil, invalid("user option name")
-		}
-
-		if seen[name] {
-			continue
-		}
-
-		seen[name] = true
-		dst = append(dst, optionReadRequest{
-			scope: scope,
-			name:  name,
-			node:  leaf(command("show-options", scopeFlag, "-q", "--", name)),
-		})
-	}
-
-	return dst, nil
-}
-
-func (s *Server) decodeReadResult(
-	label string,
-	info ServerInfo,
-	requests []readRequest,
-	rows [][]map[string]string,
-	options []optionReadRequest,
-	optVals []Value[string],
-) (ReadResult, error) {
-	out := ReadResult{
-		Server:               info,
-		Sessions:             nil,
-		Windows:              nil,
-		Links:                nil,
-		Panes:                nil,
-		Clients:              nil,
-		ServerUserOptions:    nil,
-		GlobalSessionOptions: nil,
-	}
-
-	var err error
-
-	for i, req := range requests {
-		switch req.kind {
-		case ObjectKindSession:
-			out.Sessions, err = s.decodeSessions(label, rows[i], info.Identity)
-		case ObjectKindWindow:
-			out.Windows, out.Links, err = s.decodeWindows(label, rows[i], info.Identity)
-		case ObjectKindPane:
-			out.Panes, err = s.decodePanes(label, rows[i], info.Identity)
-		case ObjectKindClient:
-			out.Clients, err = s.decodeClients(label, rows[i], info.Identity)
-		case ObjectKindWindowLink:
-			err = invalid("object kind")
-		}
-
-		if err != nil {
-			return ReadResult{}, err
-		}
-	}
-
-	assignReadOptions(&out, options, optVals)
-
-	return out, nil
-}
-
-func assignReadOptions(
-	out *ReadResult,
-	options []optionReadRequest,
-	optVals []Value[string],
-) {
-	for i, opt := range options {
-		switch opt.scope {
-		case ScopeServer:
-			if out.ServerUserOptions == nil {
-				out.ServerUserOptions = make(map[string]Value[string])
-			}
-
-			out.ServerUserOptions[opt.name] = optVals[i]
-		case ScopeGlobalSession:
-			if out.GlobalSessionOptions == nil {
-				out.GlobalSessionOptions = make(map[string]Value[string])
-			}
-
-			out.GlobalSessionOptions[opt.name] = optVals[i]
-		case ScopeSession, ScopeGlobalWindow, ScopeWindow, ScopePane:
-		}
-	}
+func (r ReadRequest) requiresSubprocess() bool {
+	return len(r.ServerUserOptions) > 0 ||
+		len(r.GlobalSessionOptions) > 0 ||
+		len(r.Options) > 0 ||
+		len(r.OptionLists) > 0 ||
+		len(r.Environments) > 0
 }

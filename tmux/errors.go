@@ -73,6 +73,9 @@ var (
 	// ErrClientChanged indicates the target client terminal disconnected or changed identity.
 	ErrClientChanged = errors.New("tmux: client identity changed")
 
+	// ErrPaneChanged indicates the target pane disappeared or changed incarnation (PID, TTY, window, or state).
+	ErrPaneChanged = errors.New("tmux: pane identity changed")
+
 	// ErrUnsupported indicates a feature or flag is not supported by this tmux version.
 	ErrUnsupported = errors.New("tmux: unsupported feature or version")
 

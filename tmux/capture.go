@@ -5,8 +5,11 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"io"
 	"os/exec"
 	"slices"
+	"strings"
+	"sync"
 
 	"github.com/zigai/gotmux/internal/wire"
 )
@@ -16,6 +19,7 @@ const (
 	captureMarkerPrefix = "TGO-CAPTURE-1:"
 	captureMissing      = "missing\n"
 	captureTitle        = "pane:"
+	captureBody         = "body\n"
 	captureEnd          = "end\n"
 
 	// tmux refuses a client command whose arguments exceed its 16 KiB message size.
@@ -37,10 +41,11 @@ type PaneCapture struct {
 
 type captureBatch struct {
 	// Pane contents cannot predict the marker, so they cannot forge a block boundary.
-	marker   string
-	maxBytes int64
-	guard    *guard
-	chunks   [][]wireNode
+	marker    string
+	maxBytes  int64
+	omitTitle bool
+	guard     *guard
+	chunks    [][]wireNode
 }
 
 // CapturePanes captures the text and title of several panes of one daemon in as few tmux round trips as
@@ -64,26 +69,188 @@ func (s *Server) CapturePanes(
 	}
 	defer op.close()
 
-	out := make([]PaneCapture, 0, len(panes))
+	if len(batch.chunks) == 0 {
+		return []PaneCapture{}, nil
+	}
 
-	for _, chunk := range batch.chunks {
-		p := plan{nodes: chunk, mode: replyRaw, allowStart: false}
-		r, runErr := s.execute(opCtx, op, p, batch.guard, nil)
-
-		captures, decodeErr := batch.captures(
-			panes[len(out):len(out)+len(chunk)],
-			r,
-			runErr,
-			opCtx.Err(),
-		)
-		if decodeErr != nil {
-			return nil, opError(capturePanesLabel, decodeErr)
+	if len(batch.chunks) == 1 {
+		captures, runErr := s.runCaptureChunk(opCtx, op, batch, batch.chunks[0], panes)
+		if runErr != nil {
+			return nil, opError(capturePanesLabel, runErr)
 		}
 
-		out = append(out, captures...)
+		return captures, nil
+	}
+
+	out, err := s.runCaptureChunksConcurrent(opCtx, op, batch, panes)
+	if err != nil {
+		return nil, opError(capturePanesLabel, err)
 	}
 
 	return out, nil
+}
+
+func (s *Server) runCaptureChunk(
+	ctx context.Context,
+	op *operation,
+	batch captureBatch,
+	chunk []wireNode,
+	panes []Pane,
+) ([]PaneCapture, error) {
+	p := plan{nodes: chunk, mode: replyRaw, allowStart: false}
+	r, runErr := s.execute(ctx, op, p, batch.guard, nil)
+
+	return batch.captures(panes, r, runErr, ctx.Err())
+}
+
+func (s *Server) runCaptureChunksConcurrent(
+	ctx context.Context,
+	op *operation,
+	batch captureBatch,
+	panes []Pane,
+) ([]PaneCapture, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err //nolint:wrapcheck // caller context error is propagated directly
+	}
+
+	chunkCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	out := make([]PaneCapture, len(panes))
+	offsets := make([]int, len(batch.chunks))
+
+	offset := 0
+	for i, chunk := range batch.chunks {
+		offsets[i] = offset
+		offset += len(chunk)
+	}
+
+	workers := min(len(batch.chunks), s.config.Limits.Concurrent)
+	sem := make(chan struct{}, workers)
+
+	var (
+		wg       sync.WaitGroup
+		budgetMu sync.Mutex
+		errOnce  sync.Once
+		firstErr error
+	)
+
+	recordErr := func(err error) {
+		errOnce.Do(func() {
+			firstErr = err
+
+			cancel()
+		})
+	}
+
+	for i, chunk := range batch.chunks {
+		if err := chunkCtx.Err(); err != nil {
+			recordErr(err)
+
+			break
+		}
+
+		sem <- struct{}{}
+
+		wg.Add(1)
+
+		go func(nodes []wireNode, start int) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			chunkOp, startIn, startOut, startErr := reserveChunkOp(&budgetMu, op)
+
+			captures, err := s.runCaptureChunk(
+				chunkCtx,
+				chunkOp,
+				batch,
+				nodes,
+				panes[start:start+len(nodes)],
+			)
+			if err != nil {
+				recordErr(err)
+
+				return
+			}
+
+			if limitErr := commitChunkBudget(
+				&budgetMu,
+				op,
+				startIn-chunkOp.input,
+				startOut-chunkOp.output,
+				startErr-chunkOp.stderr,
+			); limitErr != nil {
+				recordErr(limitErr)
+
+				return
+			}
+
+			copy(out[start:start+len(nodes)], captures)
+		}(chunk, offsets[i])
+	}
+
+	wg.Wait()
+
+	if firstErr != nil {
+		return nil, firstErr
+	}
+
+	if err := chunkCtx.Err(); err != nil {
+		return nil, err //nolint:wrapcheck // caller context error is propagated directly
+	}
+
+	return out, nil
+}
+
+func reserveChunkOp(mu *sync.Mutex, op *operation) (*operation, int64, int64, int64) {
+	mu.Lock()
+	defer mu.Unlock()
+
+	in := max(op.input, 0)
+	out := max(op.output, 0)
+	errLim := max(op.stderr, 0)
+
+	return &operation{
+		callerDone: op.callerDone,
+		close:      func() {},
+		output:     out,
+		stderr:     errLim,
+		input:      in,
+	}, in, out, errLim
+}
+
+func commitChunkBudget(
+	mu *sync.Mutex,
+	op *operation,
+	usedInput int64,
+	usedOutput int64,
+	usedStderr int64,
+) error {
+	mu.Lock()
+	defer mu.Unlock()
+
+	if usedInput > 0 {
+		op.input -= usedInput
+		if op.input < 0 {
+			return ErrInputLimit
+		}
+	}
+
+	if usedOutput > 0 {
+		op.output -= usedOutput
+		if op.output < 0 {
+			return ErrOutputLimit
+		}
+	}
+
+	if usedStderr > 0 {
+		op.stderr -= usedStderr
+		if op.stderr < 0 {
+			return ErrOutputLimit
+		}
+	}
+
+	return nil
 }
 
 func (s *Server) captureBatch(panes []Pane, opts CaptureOptions) (captureBatch, error) {
@@ -105,10 +272,11 @@ func (s *Server) captureBatch(panes []Pane, opts CaptureOptions) (captureBatch, 
 	}
 
 	batch := captureBatch{
-		marker:   captureMarkerPrefix + rand.Text() + ":",
-		maxBytes: opts.MaxBytes,
-		guard:    g,
-		chunks:   nil,
+		marker:    captureMarkerPrefix + rand.Text() + ":",
+		maxBytes:  opts.MaxBytes,
+		omitTitle: opts.OmitTitle,
+		guard:     g,
+		chunks:    nil,
 	}
 
 	nodes, err := batch.nodes(panes, opts)
@@ -154,6 +322,9 @@ func (s *Server) captureGuard(panes []Pane) (*guard, error) {
 
 func (b captureBatch) nodes(panes []Pane, opts CaptureOptions) ([]wireNode, error) {
 	nodes := make([]wireNode, len(panes))
+	bodyMarker := markerNode(b.marker + captureBody)
+	endMarker := markerNode(b.marker + captureEnd)
+	missingMarker := markerNode(b.marker + captureMissing)
 
 	for i, p := range panes {
 		args, err := captureArgs(p.h.id, opts)
@@ -161,24 +332,27 @@ func (b captureBatch) nodes(panes []Pane, opts CaptureOptions) ([]wireNode, erro
 			return nil, err
 		}
 
-		title := command(
-			"display-message",
-			"-p",
-			"-t",
-			p.h.id,
-			b.marker+captureTitle+wire.RecordFormat([]string{"pane_title"}),
-		)
+		header := bodyMarker
+		if !b.omitTitle {
+			header = leaf(command(
+				"display-message",
+				"-p",
+				"-t",
+				p.h.id,
+				b.marker+captureTitle+wire.RecordFormat([]string{"pane_title"}),
+			))
+		}
 
 		// if-shell resolves a missing target without failing, and a failed capture skips only the
 		// rest of its own branch, so every pane's outcome stays inside its own block.
 		nodes[i] = conditionNode(
 			eqFormat("pane_id", p.h.id),
 			[]wireNode{
-				leaf(title),
+				header,
 				leaf(command("capture-pane", args...)),
-				markerNode(b.marker + captureEnd),
+				endMarker,
 			},
-			[]wireNode{markerNode(b.marker + captureMissing)},
+			[]wireNode{missingMarker},
 			p.h.id,
 		)
 	}
@@ -187,27 +361,32 @@ func (b captureBatch) nodes(panes []Pane, opts CaptureOptions) ([]wireNode, erro
 }
 
 func captureChunks(g *guard, nodes []wireNode) ([][]wireNode, error) {
+	return chunkWireNodes(g, nodes, captureCommandBytes)
+}
+
+func chunkWireNodes(g *guard, nodes []wireNode, limit int) ([][]wireNode, error) {
 	base, err := commandBytes(g, nil)
 	if err != nil {
 		return nil, err
 	}
+
+	depth := guardNestingDepth(g)
 
 	var chunks [][]wireNode
 
 	start, size := 0, base
 
 	for i, node := range nodes {
-		alone, err := commandBytes(g, []wireNode{node})
+		cost, err := nodeChunkCost(depth, node, limit)
 		if err != nil {
 			return nil, err
 		}
 
-		cost := alone - base + captureSeparatorBytes
-		if base+cost > captureCommandBytes {
+		if base+cost > limit {
 			return nil, ErrInputLimit
 		}
 
-		if size+cost > captureCommandBytes {
+		if size+cost > limit {
 			chunks = append(chunks, nodes[start:i])
 			start, size = i, base
 		}
@@ -220,6 +399,72 @@ func captureChunks(g *guard, nodes []wireNode) ([][]wireNode, error) {
 	}
 
 	return chunks, nil
+}
+
+func guardNestingDepth(g *guard) int {
+	if g == nil {
+		return 0
+	}
+
+	return 1 + len(g.links) + len(g.clients) + len(g.panes)
+}
+
+func nodeChunkCost(depth int, node wireNode, limit int) (int, error) {
+	if depth == 0 {
+		return unguardedNodeArgvBytes(node, limit)
+	}
+
+	c := wire.Counter{Limit: int64(limit), N: 0, Err: nil}
+
+	var w io.Writer = &c
+	for range depth - 1 {
+		w = wire.QuoteWriter{W: w}
+	}
+
+	if err := writeNode(w, node); err != nil {
+		if errors.Is(err, wire.ErrEncodedSizeLimit) {
+			return 0, ErrInputLimit
+		}
+
+		return 0, err
+	}
+
+	// Each additional node in a guarded command list is preceded by " ; ", plus at most one
+	// trailing-semicolon escape byte in the outer argv element.
+	return int(c.N) + captureSeparatorBytes + 1, nil
+}
+
+func unguardedNodeArgvBytes(node wireNode, limit int) (int, error) {
+	total := len(node.name) + 1
+
+	for _, a := range node.args {
+		if a.nested == nil {
+			n := len(a.text)
+			if strings.HasSuffix(a.text, ";") {
+				n++
+			}
+
+			total += n + 1
+
+			continue
+		}
+
+		c := wire.Counter{Limit: int64(limit), N: 0, Err: nil}
+		if err := writeNodes(&c, a.nested); err != nil {
+			if errors.Is(err, wire.ErrEncodedSizeLimit) {
+				return 0, ErrInputLimit
+			}
+
+			return 0, err
+		}
+
+		const nestedArgOverhead = 2
+
+		total += int(c.N) + nestedArgOverhead
+	}
+
+	// Separator argv element ";" plus NUL terminator.
+	return total + len(";") + 1, nil
 }
 
 func commandBytes(g *guard, nodes []wireNode) (int, error) {
@@ -348,20 +593,25 @@ func (b captureBatch) decodeBlock(data []byte, entry *PaneCapture) ([]byte, bool
 		return rest, true, true
 	}
 
-	block, found = bytes.CutPrefix(block, []byte(captureTitle))
-	if !found {
-		return nil, false, false
+	if b.omitTitle {
+		block, found = bytes.CutPrefix(block, []byte(captureBody))
+		if !found {
+			return nil, false, false
+		}
+	} else {
+		block, found = bytes.CutPrefix(block, []byte(captureTitle))
+		if !found {
+			return nil, false, false
+		}
+
+		fields, tail, err := wire.ParseRecordSlice(block)
+		if err != nil || len(fields) != 1 {
+			return nil, false, false
+		}
+
+		entry.Title = fields[0]
+		block = tail
 	}
-
-	reader := bytes.NewReader(block)
-
-	fields, err := wire.ReadRecordFields(reader, int64(reader.Len()))
-	if err != nil || len(fields) != 1 {
-		return nil, false, false
-	}
-
-	entry.Title = fields[0]
-	block = block[len(block)-reader.Len():]
 
 	output, after, found := bytes.Cut(block, marker)
 	if rest, ended := bytes.CutPrefix(after, []byte(captureEnd)); found && ended {

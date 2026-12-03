@@ -144,12 +144,7 @@ func (s *Server) endpointActionFrom(
 	}
 	defer op.close()
 
-	info, err := s.verifiedInfo(opCtx, op)
-	if err != nil {
-		return opError(label, err)
-	}
-
-	_, err = s.execute(opCtx, op, emptyPlan(command(name, args...)), newGuard(info.Identity), nil)
+	_, err = s.execute(opCtx, op, emptyPlan(command(name, args...)), s.serverGuard(), nil)
 
 	return opError(label, err)
 }
@@ -413,37 +408,43 @@ func tmuxEnvFlags(env map[string]string) ([]string, error) {
 	return args, nil
 }
 
-func respawn(ctx context.Context, label string, h handle, name string, opts RespawnOptions) error {
+func respawnArgs(target string, opts RespawnOptions) ([]string, error) {
 	if opts.PreserveEnvironment {
-		return opError(
-			label,
-			unsupported(
-				"preserving the original process environment; use explicit environment overrides",
-			),
+		return nil, unsupported(
+			"preserving the original process environment; use explicit environment overrides",
 		)
 	}
 
 	extra, argv, err := programArgs(opts.Dir, opts.Env, opts.Program)
 	if err != nil {
-		return opError(label, err)
+		return nil, err
 	}
 
-	args := []string{"-t", h.id}
+	args := []string{"-t", target}
 	if opts.KillRunning {
 		args = append(args, "-k")
 	}
 
 	tmuxEnvArgs, err := tmuxEnvFlags(opts.TmuxEnv)
 	if err != nil {
-		return opError(label, err)
+		return nil, err
 	}
 
 	args = append(args, tmuxEnvArgs...)
-
 	args = append(args, extra...)
+
 	if len(argv) > 0 {
 		args = append(args, "--")
 		args = append(args, argv...)
+	}
+
+	return args, nil
+}
+
+func respawn(ctx context.Context, label string, h handle, name string, opts RespawnOptions) error {
+	args, err := respawnArgs(h.id, opts)
+	if err != nil {
+		return opError(label, err)
 	}
 
 	return h.act(ctx, label, name, args...)

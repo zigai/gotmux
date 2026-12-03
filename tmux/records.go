@@ -2,7 +2,16 @@ package tmux
 
 import "time"
 
-type rawRecord struct{ raw map[string]string }
+type rawRecord struct {
+	//exhaustruct:optional
+	raw map[string]string
+	//exhaustruct:optional
+	fields []string
+	//exhaustruct:optional
+	values []string
+	//exhaustruct:optional
+	identity *ServerInfo
+}
 
 // ServerInfo captures daemon-level metadata returned by [Server.Probe].
 type ServerInfo struct {
@@ -238,12 +247,57 @@ type ClientInfo struct {
 // Returns false if the format variable was not requested via [QueryOptions.ExtraFields]
 // or was absent from the response. (Distinguishable from a present empty string).
 func (r rawRecord) Raw(name string) ([]byte, bool) {
-	s, ok := r.raw[name]
+	s, ok := r.lookup(name)
 	if !ok {
 		return nil, false
 	}
 
 	return []byte(s), true
+}
+
+func (r rawRecord) lookup(name string) (string, bool) {
+	if r.raw != nil {
+		s, ok := r.raw[name]
+
+		return s, ok
+	}
+
+	for i, f := range r.fields {
+		if f == name {
+			return r.values[i], true
+		}
+	}
+
+	if r.identity != nil {
+		return r.identity.lookup(name)
+	}
+
+	return "", false
+}
+
+func (r rawRecord) toMap() map[string]string {
+	if r.raw != nil {
+		return r.raw
+	}
+
+	size := len(r.fields)
+	if r.identity != nil {
+		size += len(r.identity.fields)
+	}
+
+	m := make(map[string]string, size)
+
+	if r.identity != nil {
+		for i, f := range r.identity.fields {
+			m[f] = r.identity.values[i]
+		}
+	}
+
+	for i, f := range r.fields {
+		m[f] = r.values[i]
+	}
+
+	return m
 }
 
 // Handle returns a [Session] handle with provenance tied to the daemon where this record was observed.

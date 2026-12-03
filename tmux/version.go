@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	supportedStablePattern = `^([a-zA-Z_-]+-)?(([4-9]|[1-9][0-9]+)[.][0-9]+|3[.]([6-9]|[1-9][0-9]+))[a-z]?(-.*)?$` +
+	supportedStablePattern = `^([a-zA-Z_-]+-)?(([4-9]|[1-9][0-9]+)[.][0-9]+|3[.]([6-9]|[1-9][0-9]+))([^0-9].*)?$` +
 		`|^master$|^next$`
 	unsupportedStartupVersion = "TGO-GUARD-1:unsupported-version\n"
 	minMajorVersion           = 3
@@ -86,6 +86,16 @@ func ParseVersion(raw string) Version {
 		return v
 	}
 
+	if fast, ok := parseSimpleVersion(raw, s); ok {
+		return fast
+	}
+
+	return parseRegexVersion(raw, s)
+}
+
+func parseRegexVersion(raw string, s string) Version {
+	v := Version{Raw: raw, Major: 0, Minor: 0, Patch: "", Suffix: "", Recognized: false}
+
 	m := versionPattern.FindStringSubmatch(s)
 	if m == nil {
 		return v
@@ -122,6 +132,79 @@ func ParseVersion(raw string) Version {
 	return v
 }
 
+func parseSimpleVersion(raw string, s string) (Version, bool) {
+	majorStr, rest, ok := strings.Cut(s, ".")
+	if !ok {
+		return Version{}, false
+	}
+
+	major, ok := parsePositiveDigits(majorStr)
+	if !ok {
+		return Version{}, false
+	}
+
+	minorStr, tail := splitLeadingDigits(rest)
+
+	minor, ok := parsePositiveDigits(minorStr)
+	if !ok {
+		return Version{}, false
+	}
+
+	patch, ok := parseSimplePatch(tail)
+	if !ok {
+		return Version{}, false
+	}
+
+	return Version{
+		Raw:        raw,
+		Major:      major,
+		Minor:      minor,
+		Patch:      patch,
+		Suffix:     "",
+		Recognized: true,
+	}, true
+}
+
+func splitLeadingDigits(s string) (string, string) {
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+
+	return s[:i], s[i:]
+}
+
+func parseSimplePatch(tail string) (string, bool) {
+	if tail == "" {
+		return "", true
+	}
+
+	if len(tail) == 1 && tail[0] >= 'a' && tail[0] <= 'z' {
+		return tail, true
+	}
+
+	return "", false
+}
+
+func parsePositiveDigits(s string) (int, bool) {
+	if s == "" || len(s) > 9 {
+		return 0, false
+	}
+
+	val := 0
+
+	for i := range len(s) {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+
+		val = val*10 + int(c-'0') //nolint:mnd // base 10 conversion
+	}
+
+	return val, true
+}
+
 // AtLeast reports whether the version's major and minor numbers are greater than
 // or equal to the specified numbers. It is false for an unversioned OpenBSD build.
 func (v Version) AtLeast(major int, minor int) bool {
@@ -151,8 +234,8 @@ func supportedVersion(v Version) error {
 }
 
 func daemonVersion(d *recordDecoder) (Version, error) {
-	v := ParseVersion(d.str("version"))
-	if v.unversioned() && d.str(schema.FeatureEvidence) != "" {
+	v := ParseVersion(d.at(idxIdentityVersion, "version"))
+	if v.unversioned() && d.at(idxIdentityFeature, schema.FeatureEvidence) != "" {
 		return v, nil
 	}
 
@@ -225,7 +308,15 @@ func (s *Server) Capabilities(ctx context.Context) (Capabilities, error) {
 	}
 	defer op.close()
 
-	info, err := s.verifiedInfo(opCtx, op)
+	fields := []string{"command_list_name"}
+	req := readRequest{
+		kind:          ObjectKind("commands"),
+		fields:        fields,
+		node:          leaf(command("list-commands", "-F", wire.RecordFormat(fields))),
+		omitsIdentity: false,
+	}
+
+	info, sections, err := s.readRecords(opCtx, "Server.Capabilities", op, []readRequest{req})
 	if err != nil {
 		return Capabilities{}, opError("Server.Capabilities", err)
 	}
@@ -235,40 +326,19 @@ func (s *Server) Capabilities(ctx context.Context) (Capabilities, error) {
 		Version:   info.Version,
 		Transport: s.Transport(),
 		Support:   s.Support(),
-		Commands:  nil,
+		Commands:  make([]string, 0, len(sections[0])),
 	}
 
-	r, err := s.execute(
-		opCtx,
-		op,
-		recordsPlan(
-			command("list-commands", "-F", wire.RecordFormat([]string{"command_list_name"})),
-		),
-		newGuard(info.Identity),
-		nil,
-	)
-	if err != nil {
-		return Capabilities{}, opError("Server.Capabilities", err)
-	}
-
-	rows, err := wire.ParseRecords(r.Stdout, 1)
-	if err != nil {
-		return Capabilities{}, afterError(
-			"Server.Capabilities",
-			decodeError("commands", "command_list_name", err),
-		)
-	}
-
-	c.Commands = make([]string, 0, len(rows))
-	for _, row := range rows {
-		if _, err := NewCommand(row[0]); err != nil {
+	for _, row := range sections[0] {
+		name := row.values[0]
+		if _, err := NewCommand(name); err != nil {
 			return Capabilities{}, afterError(
 				"Server.Capabilities",
 				decodeError("commands", "command_list_name", err),
 			)
 		}
 
-		c.Commands = append(c.Commands, row[0])
+		c.Commands = append(c.Commands, name)
 	}
 
 	sort.Strings(c.Commands)

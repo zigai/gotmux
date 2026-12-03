@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"runtime/debug"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -725,4 +727,98 @@ func testConnection(s *Server, cancel context.CancelCauseFunc) *Connection {
 	})
 
 	return newConnection(s, opts, cancel)
+}
+
+func TestControlRootArgsHonorsOverrides(t *testing.T) {
+	s := localServer(t)
+
+	args := s.controlRootArgs(ControlOptions{
+		UTF8:             UTF8Omit,
+		Colors256:        true,
+		TerminalFeatures: []string{"RGB"},
+	})
+	if slices.Contains(args, "-u") {
+		t.Fatalf("controlRootArgs with UTF8Omit still contains -u: %v", args)
+	}
+
+	if !slices.Contains(args, "-2") {
+		t.Fatalf("controlRootArgs with Colors256 missing -2: %v", args)
+	}
+
+	if !slices.Contains(args, "-T") || !slices.Contains(args, "RGB") {
+		t.Fatalf("controlRootArgs with TerminalFeatures missing -T RGB: %v", args)
+	}
+}
+
+func TestVerifyStartupRejectsMalformedClientRecord(t *testing.T) {
+	s := localServer(t)
+
+	_, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+
+	c := testConnection(s, cancel)
+
+	raw := encodeNetstringRecord([]string{
+		"42",
+		"100",
+		s.endpoint.String(),
+		"3.6",
+		"1",
+		"/dev/pts/1",
+		"/dev/pts/1",
+		"not-a-pid",
+		"100",
+		"100",
+		"80",
+		"24",
+		"$0",
+		"1",
+		"0",
+		"utf8",
+	})
+	if err := c.verifyStartup([]byte(raw)); err == nil {
+		t.Fatalf("verifyStartup accepted malformed client record")
+	}
+}
+
+func TestConnectionClientInfoClonesFlags(t *testing.T) {
+	s := localServer(t)
+
+	_, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+
+	c := testConnection(s, cancel)
+	c.cachedClientInfo = ClientInfo{Flags: []string{"focused", "utf8"}}
+	c.hasClient = true
+
+	snap1, ok := c.ClientInfo()
+	if !ok {
+		t.Fatal("expected cached ClientInfo")
+	}
+
+	snap1.Flags[0] = "mutated"
+
+	snap2, ok := c.ClientInfo()
+	if !ok || snap2.Flags[0] != "focused" {
+		t.Fatalf("ClientInfo Flags aliased cache: %v", snap2.Flags)
+	}
+}
+
+func encodeNetstringRecord(values []string) string {
+	var b strings.Builder
+
+	b.WriteString(wire.RecordPrefix)
+	b.WriteString(strconv.Itoa(len(values)))
+	b.WriteByte(':')
+
+	for _, v := range values {
+		b.WriteString(strconv.Itoa(len(v)))
+		b.WriteByte(':')
+		b.WriteString(v)
+		b.WriteByte(',')
+	}
+
+	b.WriteByte('\n')
+
+	return b.String()
 }

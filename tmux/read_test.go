@@ -105,29 +105,29 @@ func TestReadRejectsEmptyRequest(t *testing.T) {
 
 func TestDecodeReadWithOptions(t *testing.T) {
 	s := localServer(t)
-	listReqs := readFixtureRequests(t, ObjectKindSession)
-	optReqs := []optionReadRequest{
-		{
-			scope: ScopeServer,
-			name:  "@a",
-			node:  leaf(command("show-options", "-s", "-q", "--", "@a")),
-		},
-		{
-			scope: ScopeGlobalSession,
-			name:  "@b",
-			node:  leaf(command("show-options", "-g", "-q", "--", "@b")),
-		},
-		{
-			scope: ScopeGlobalSession,
-			name:  "@c",
-			node:  leaf(command("show-options", "-g", "-q", "--", "@c")),
-		},
-	}
 
 	t.Run("lists plus mixed set, empty, and unset options", func(t *testing.T) {
+		req := ReadRequest{
+			Sessions:             PresentValue(QueryOptions{}),
+			ServerUserOptions:    []string{"@a"},
+			GlobalSessionOptions: []string{"@b", "@c"},
+		}
+
+		requests, rawSections, _, err := s.buildReadParts(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sessFields := sessionFixture(s)
+
+		sessVals := make([]string, len(requests[0].fields))
+		for i, f := range requests[0].fields {
+			sessVals[i] = sessFields[f]
+		}
+
 		data := readFixtureOutput(
 			s,
-			readFixtureRow(listReqs[0]),
+			string(wire.EncodeRecord(sessVals)),
 			readFixtureBoundary,
 			"@a \"hello world\"\n",
 			readFixtureBoundary,
@@ -136,39 +136,62 @@ func TestDecodeReadWithOptions(t *testing.T) {
 			"@c \"\"\n",
 		)
 
-		info, rows, vals, err := s.decodeReadWithOptions(
-			"Server.Read",
+		info, rows, chunks, err := s.decodeReadWithSections(
 			data,
 			true,
-			listReqs,
-			optReqs,
+			requests,
+			len(rawSections),
+			readBoundary,
 		)
 		if err != nil {
 			t.Fatal(err)
 		}
 
-		if !info.Identity.sameDaemon(fixtureIdentity(s)) {
-			t.Fatalf("identity = %+v, want fixture daemon", info.Identity)
+		res, err := s.decodeReadResult(
+			"Server.Read",
+			info,
+			req,
+			requests,
+			rows,
+			rawSections,
+			chunks,
+		)
+		if err != nil {
+			t.Fatal(err)
 		}
 
-		if len(rows) != 1 || len(rows[0]) != 1 {
-			t.Fatalf("rows = %+v, want 1 row", rows)
+		if !res.Server.Identity.sameDaemon(fixtureIdentity(s)) {
+			t.Fatalf("identity = %+v, want fixture daemon", res.Server.Identity)
 		}
 
-		if got, ok := vals[0].Get(); !ok || got != "hello world" {
+		if len(res.Sessions) != 1 {
+			t.Fatalf("sessions = %+v, want 1 session", res.Sessions)
+		}
+
+		if got, ok := res.ServerUserOptions["@a"].Get(); !ok || got != "hello world" {
 			t.Fatalf("@a = (%q, %v), want (hello world, true)", got, ok)
 		}
 
-		if _, ok := vals[1].Get(); ok {
+		if _, ok := res.GlobalSessionOptions["@b"].Get(); ok {
 			t.Fatalf("@b should be unavailable")
 		}
 
-		if got, ok := vals[2].Get(); !ok || got != "" {
+		if got, ok := res.GlobalSessionOptions["@c"].Get(); !ok || got != "" {
 			t.Fatalf("@c = (%q, %v), want (\"\", true)", got, ok)
 		}
 	})
 
 	t.Run("options only", func(t *testing.T) {
+		req := ReadRequest{
+			ServerUserOptions:    []string{"@a"},
+			GlobalSessionOptions: []string{"@b", "@c"},
+		}
+
+		requests, rawSections, _, err := s.buildReadParts(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+
 		data := readFixtureOutput(
 			s,
 			"@a \"val\"\n",
@@ -178,20 +201,39 @@ func TestDecodeReadWithOptions(t *testing.T) {
 			"",
 		)
 
-		_, rows, vals, err := s.decodeReadWithOptions("Server.Read", data, true, nil, optReqs)
+		info, rows, chunks, err := s.decodeReadWithSections(
+			data,
+			true,
+			requests,
+			len(rawSections),
+			readBoundary,
+		)
 		if err != nil {
 			t.Fatal(err)
 		}
 
-		if len(rows) != 0 {
-			t.Fatalf("rows = %+v, want empty", rows)
+		res, err := s.decodeReadResult(
+			"Server.Read",
+			info,
+			req,
+			requests,
+			rows,
+			rawSections,
+			chunks,
+		)
+		if err != nil {
+			t.Fatal(err)
 		}
 
-		if got, ok := vals[1].Get(); !ok || got != `{"x":1}` {
+		if len(res.Sessions) != 0 {
+			t.Fatalf("sessions = %+v, want empty", res.Sessions)
+		}
+
+		if got, ok := res.GlobalSessionOptions["@b"].Get(); !ok || got != `{"x":1}` {
 			t.Fatalf("@b = (%q, %v), want json", got, ok)
 		}
 
-		if _, ok := vals[2].Get(); ok {
+		if _, ok := res.GlobalSessionOptions["@c"].Get(); ok {
 			t.Fatalf("@c should be unavailable")
 		}
 	})
@@ -202,6 +244,101 @@ func TestDecodeReadWithOptions(t *testing.T) {
 		})
 		if !errors.Is(err, ErrInvalidArgument) {
 			t.Fatalf("err = %v, want ErrInvalidArgument", err)
+		}
+	})
+
+	t.Run("rejects handle from replacement daemon on bound server", func(t *testing.T) {
+		boundID := fixtureIdentity(s)
+		otherID := boundID
+		otherID.PID++
+
+		boundSrv := *s
+		boundSrv.bound = &boundID
+
+		foreignSess := Session{h: handle{
+			server: s,
+			origin: otherID,
+			id:     "$1",
+			kind:   ObjectKindSession,
+		}}
+
+		_, _, _, err := boundSrv.buildReadParts(ReadRequest{
+			Options: []OptionReadRequest{{Session: foreignSess, Name: "@a"}},
+		})
+		if !errors.Is(err, ErrInvalidHandle) {
+			t.Fatalf("bound buildReadParts err = %v, want ErrInvalidHandle", err)
+		}
+	})
+
+	t.Run("splits large record-only read requests into chunks", func(t *testing.T) {
+		queries := make([]RecordQuery, 0, 50)
+		for range 50 {
+			queries = append(queries, RecordQuery{
+				Kind: ObjectKindPane,
+				Fields: []string{
+					"pane_id",
+					"window_id",
+					"session_id",
+					"pane_title",
+					"pane_current_path",
+					"pane_current_command",
+					"pane_tty",
+					"pane_width",
+					"pane_height",
+					"pane_left",
+					"pane_top",
+					"pane_active",
+					"history_size",
+					"pane_dead",
+					"cursor_x",
+					"cursor_y",
+					"pane_in_mode",
+					"pane_mode",
+				},
+			})
+		}
+
+		requests, rawSections, g, err := s.buildReadParts(ReadRequest{Records: queries})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		chunks, err := s.splitReadChunks(requests, rawSections, readBoundary, g)
+		if err != nil {
+			t.Fatalf("splitReadChunks: %v", err)
+		}
+
+		if len(chunks.extraRequests) == 0 {
+			t.Fatalf("expected record requests to split across multiple chunks")
+		}
+
+		total := len(chunks.firstRequests)
+		for _, extra := range chunks.extraRequests {
+			total += len(extra)
+		}
+
+		if total != len(queries) {
+			t.Fatalf("chunked request count = %d, want %d", total, len(queries))
+		}
+	})
+
+	t.Run("splitLineBoundary ignores inline substrings", func(t *testing.T) {
+		boundary := "TGO-SEC-1:token"
+		first := "VAR=\"prefix " + boundary + " suffix\"; export VAR;\n"
+		second := "VAR2=\"ok\"; export VAR2;\n"
+		data := []byte(first + boundary + "\n" + second)
+
+		sections, ok := splitLineBoundary(data, boundary, 2)
+		if !ok {
+			t.Fatal("splitLineBoundary failed")
+		}
+
+		if string(sections[0]) != first {
+			t.Fatalf("section 0 = %q", sections[0])
+		}
+
+		if string(sections[1]) != second {
+			t.Fatalf("section 1 = %q", sections[1])
 		}
 	})
 }

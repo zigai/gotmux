@@ -262,7 +262,7 @@ func (s *Server) NewSession(ctx context.Context, opts NewSessionOptions) (Sessio
 		return Session{}, opError("Server.NewSession", err)
 	}
 
-	sg, err := s.resolveStartGuard(opCtx, op, opts.Start)
+	sg, err := s.resolveStartGuard(opCtx, op, opts.Start, opts.Group != "")
 	if err != nil {
 		return Session{}, opError("Server.NewSession", err)
 	}
@@ -614,7 +614,7 @@ func (s *Server) parseCreatedSession(label string, data []byte, g *guard) (Sessi
 	}
 
 	var expected *ServerIdentity
-	if g != nil {
+	if g != nil && g.identity.valid() {
 		expected = &g.identity
 	}
 
@@ -649,28 +649,49 @@ func (s *Server) resolveStartGuard(
 	ctx context.Context,
 	op *operation,
 	start StartPolicy,
+	needsIdentity bool,
 ) (startGuard, error) {
+	if s.canUseVersionStartGuard(start, needsIdentity) {
+		return startGuard{guard: versionGuard(), allowStart: false}, nil
+	}
+
 	info, err := s.verifiedInfo(ctx, op)
-	switch {
-	case err == nil:
+	if err == nil {
 		return startGuard{guard: newGuard(info.Identity), allowStart: false}, nil
-	case errors.Is(err, ErrNoServer) && start == StartPolicyAllowStart && s.conn == nil && s.bound == nil:
-		v, verErr := s.executableVersion(ctx, op)
-		if verErr != nil {
-			return startGuard{guard: nil, allowStart: false}, verErr
-		}
+	}
 
-		// An unversioned build is checked by the daemon-side startup condition instead.
-		if verErr := supportedVersion(v); verErr != nil && !v.unversioned() {
-			return startGuard{guard: nil, allowStart: false}, verErr
-		}
-
-		return startGuard{guard: nil, allowStart: true}, nil
-	case errors.Is(err, ErrNoServer) && start == StartPolicyExistingOnly:
-		return startGuard{guard: nil, allowStart: false}, ErrNoServer
-	default:
+	if !errors.Is(err, ErrNoServer) {
 		return startGuard{guard: nil, allowStart: false}, err
 	}
+
+	if start == StartPolicyExistingOnly {
+		return startGuard{guard: nil, allowStart: false}, ErrNoServer
+	}
+
+	if start != StartPolicyAllowStart || s.conn != nil || s.bound != nil {
+		return startGuard{guard: nil, allowStart: false}, err
+	}
+
+	return s.allowStartGuard(ctx, op)
+}
+
+func (s *Server) canUseVersionStartGuard(start StartPolicy, needsIdentity bool) bool {
+	return s.bound == nil && s.conn == nil && s.lifetime == nil &&
+		start == StartPolicyExistingOnly && !needsIdentity
+}
+
+func (s *Server) allowStartGuard(ctx context.Context, op *operation) (startGuard, error) {
+	v, verErr := s.executableVersion(ctx, op)
+	if verErr != nil {
+		return startGuard{guard: nil, allowStart: false}, verErr
+	}
+
+	// An unversioned build is checked by the daemon-side startup condition instead.
+	if verErr := supportedVersion(v); verErr != nil && !v.unversioned() {
+		return startGuard{guard: nil, allowStart: false}, verErr
+	}
+
+	return startGuard{guard: nil, allowStart: true}, nil
 }
 
 func newWindowArgs(sessionID string, opts NewWindowOptions) ([]string, error) {

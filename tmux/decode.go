@@ -9,9 +9,93 @@ import (
 	"github.com/zigai/gotmux/internal/wire"
 )
 
+const (
+	idxIdentityPID = iota
+	idxIdentityStartTime
+	idxIdentitySocketPath
+	idxIdentityVersion
+	idxIdentityFeature
+)
+
+const (
+	idxSessionID = iota
+	idxSessionName
+	idxSessionPath
+	idxSessionCreated
+	idxSessionActivity
+	idxSessionAttached
+	idxSessionWindows
+	idxSessionGroup
+	idxSessionGrouped
+)
+
+const (
+	idxWindowID = iota
+	idxWindowName
+	idxWindowWidth
+	idxWindowHeight
+	idxWindowPanes
+	idxWindowLayout
+	idxWindowZoomedFlag
+	idxWindowSessionID
+	idxWindowIndex
+	idxWindowActive
+	idxWindowFlags
+)
+
+const (
+	idxPaneID = iota
+	idxPaneWindowID
+	idxPaneIndex
+	idxPaneTitle
+	idxPaneCurrentPath
+	idxPaneCurrentCommand
+	idxPanePID
+	idxPaneTTY
+	idxPaneWidth
+	idxPaneHeight
+	idxPaneLeft
+	idxPaneTop
+	idxPaneActive
+	idxPaneHistorySize
+	idxPaneAlternateOn
+	idxPaneDead
+	idxPaneDeadStatus
+	idxPaneCursorX
+	idxPaneCursorY
+	idxPaneInMode
+	idxPaneMode
+	idxPaneSelectionPresent
+	idxPaneSelectionStartX
+	idxPaneSelectionStartY
+	idxPaneSelectionEndX
+	idxPaneSelectionEndY
+	idxPaneRectangleToggle
+	idxPaneScrollPosition
+	idxPaneSessionID
+	idxPaneSessionName
+	idxPaneWindowName
+	idxPaneWindowIndex
+)
+
+const (
+	idxClientName = iota
+	idxClientTTY
+	idxClientPID
+	idxClientCreated
+	idxClientActivity
+	idxClientWidth
+	idxClientHeight
+	idxClientSessionID
+	idxClientControlMode
+	idxClientReadOnly
+	idxClientFlags
+)
+
 type recordDecoder struct {
-	kind string
-	raw  map[string]string
+	kind   string
+	record rawRecord
+	offset int
 	//exhaustruct:optional
 	err error
 }
@@ -29,8 +113,19 @@ func (d *recordDecoder) fail(field string, err error) {
 	}
 }
 
-func (d *recordDecoder) str(field string) string {
-	v, ok := d.raw[field]
+func (d *recordDecoder) at(index int, field string) string {
+	if d.record.raw == nil {
+		pos := d.offset + index
+		if pos < len(d.record.values) {
+			return d.record.values[pos]
+		}
+
+		d.fail(field, wire.ErrRecord)
+
+		return ""
+	}
+
+	v, ok := d.record.raw[field]
 	if !ok {
 		d.fail(field, wire.ErrRecord)
 	}
@@ -38,8 +133,23 @@ func (d *recordDecoder) str(field string) string {
 	return v
 }
 
-func (d *recordDecoder) integer(field string) int {
-	v, err := strconv.Atoi(d.str(field))
+func (d *recordDecoder) optionalAt(index int, field string) (string, bool) {
+	if d.record.raw == nil {
+		pos := d.offset + index
+		if pos < len(d.record.values) {
+			return d.record.values[pos], true
+		}
+
+		return "", false
+	}
+
+	v, ok := d.record.raw[field]
+
+	return v, ok
+}
+
+func (d *recordDecoder) integerAt(index int, field string) int {
+	v, err := strconv.Atoi(d.at(index, field))
 	if err != nil {
 		d.fail(field, wire.ErrRecord)
 	}
@@ -47,8 +157,8 @@ func (d *recordDecoder) integer(field string) int {
 	return v
 }
 
-func (d *recordDecoder) nonnegative(field string) int {
-	v := d.integer(field)
+func (d *recordDecoder) nonnegativeAt(index int, field string) int {
+	v := d.integerAt(index, field)
 	if v < 0 {
 		d.fail(field, wire.ErrRecord)
 	}
@@ -56,8 +166,8 @@ func (d *recordDecoder) nonnegative(field string) int {
 	return v
 }
 
-func (d *recordDecoder) optionalNonnegative(field string) int {
-	s := d.str(field)
+func (d *recordDecoder) optionalNonnegativeAt(index int, field string) int {
+	s := d.at(index, field)
 	if s == "" {
 		return 0
 	}
@@ -71,8 +181,8 @@ func (d *recordDecoder) optionalNonnegative(field string) int {
 	return v
 }
 
-func (d *recordDecoder) boolean(field string) bool {
-	v := d.str(field)
+func (d *recordDecoder) booleanAt(index int, field string) bool {
+	v := d.at(index, field)
 	if v != "0" && v != "1" {
 		d.fail(field, wire.ErrRecord)
 	}
@@ -80,13 +190,27 @@ func (d *recordDecoder) boolean(field string) bool {
 	return v == "1"
 }
 
-func (d *recordDecoder) timestamp(field string) time.Time {
-	n, err := strconv.ParseInt(d.str(field), 10, 64)
+func (d *recordDecoder) timestampAt(index int, field string) time.Time {
+	n, err := strconv.ParseInt(d.at(index, field), 10, 64)
 	if err != nil || n < 0 {
 		d.fail(field, wire.ErrRecord)
 	}
 
 	return time.Unix(n, 0)
+}
+
+func parseRawRows(data []byte, fields []string, kind string) ([]rawRecord, error) {
+	rows, err := wire.ParseRecords(data, len(fields))
+	if err != nil {
+		return nil, decodeError(kind, "record", err)
+	}
+
+	out := make([]rawRecord, len(rows))
+	for i, row := range rows {
+		out[i] = rawRecord{fields: fields, values: row}
+	}
+
+	return out, nil
 }
 
 func parseRaw(data []byte, fields []string, kind string) ([]map[string]string, error) {
@@ -97,12 +221,7 @@ func parseRaw(data []byte, fields []string, kind string) ([]map[string]string, e
 
 	out := make([]map[string]string, 0, len(rows))
 	for _, row := range rows {
-		m := make(map[string]string, len(fields))
-		for i, f := range fields {
-			m[f] = row[i]
-		}
-
-		out = append(out, m)
+		out = append(out, recordMap(fields, row))
 	}
 
 	return out, nil
@@ -111,9 +230,9 @@ func parseRaw(data []byte, fields []string, kind string) ([]map[string]string, e
 func (s *Server) decodeIdentity(d *recordDecoder) ServerIdentity {
 	id := ServerIdentity{
 		Endpoint:       s.endpoint,
-		PID:            d.nonnegative("pid"),
-		Started:        d.timestamp("start_time"),
-		ReportedSocket: d.str("socket_path"),
+		PID:            d.nonnegativeAt(idxIdentityPID, "pid"),
+		Started:        d.timestampAt(idxIdentityStartTime, "start_time"),
+		ReportedSocket: d.at(idxIdentitySocketPath, "socket_path"),
 		Generation:     0,
 	}
 	if s.conn != nil {
@@ -129,12 +248,23 @@ func (s *Server) decodeIdentity(d *recordDecoder) ServerIdentity {
 	return id
 }
 
-func (s *Server) decoder(
-	m map[string]string,
+func (s *Server) decoderForRecord(
+	rec rawRecord,
 	kind string,
 	expected *ServerIdentity,
 ) (*recordDecoder, ServerIdentity) {
-	d := &recordDecoder{kind: kind, raw: m}
+	if rec.raw == nil && rec.identity != nil {
+		d := &recordDecoder{kind: kind, record: rec, offset: 0}
+		id := rec.identity.Identity
+
+		if expected != nil && expected.valid() && !id.sameDaemon(*expected) {
+			d.fail("identity", ErrServerChanged)
+		}
+
+		return d, id
+	}
+
+	d := &recordDecoder{kind: kind, record: rec, offset: 0}
 
 	id := s.decodeIdentity(d)
 	if expected != nil && expected.valid() && !id.sameDaemon(*expected) {
@@ -143,6 +273,10 @@ func (s *Server) decoder(
 
 	if _, err := daemonVersion(d); err != nil {
 		d.fail("version", err)
+	}
+
+	if rec.raw == nil {
+		d.offset = len(schema.Identity)
 	}
 
 	return d, id
@@ -159,27 +293,34 @@ func (s *Server) newHandle(id string, kind ObjectKind, origin ServerIdentity) ha
 }
 
 func (s *Server) decodeSession(m map[string]string, expected *ServerIdentity) (SessionInfo, error) {
-	d, id := s.decoder(m, "session", expected)
+	return s.decodeSessionRecord(rawRecord{raw: m}, expected)
+}
 
-	sid := SessionID(d.str("session_id"))
+func (s *Server) decodeSessionRecord(
+	rec rawRecord,
+	expected *ServerIdentity,
+) (SessionInfo, error) {
+	d, id := s.decoderForRecord(rec, "session", expected)
+
+	sid := SessionID(d.at(idxSessionID, "session_id"))
 	if !sid.Valid() {
 		d.fail("session_id", wire.ErrRecord)
 	}
 
 	group := UnavailableValue[string]()
-	if d.boolean("session_grouped") {
-		group = PresentValue(d.str("session_group"))
+	if d.booleanAt(idxSessionGrouped, "session_grouped") {
+		group = PresentValue(d.at(idxSessionGroup, "session_group"))
 	}
 
 	v := SessionInfo{
-		rawRecord:   rawRecord{raw: m},
+		rawRecord:   rec,
 		ID:          sid,
-		Name:        d.str("session_name"),
-		Path:        d.str("session_path"),
-		Created:     d.timestamp("session_created"),
-		Activity:    d.timestamp("session_activity"),
-		Attached:    d.nonnegative("session_attached"),
-		WindowCount: d.nonnegative("session_windows"),
+		Name:        d.at(idxSessionName, "session_name"),
+		Path:        d.at(idxSessionPath, "session_path"),
+		Created:     d.timestampAt(idxSessionCreated, "session_created"),
+		Activity:    d.timestampAt(idxSessionActivity, "session_activity"),
+		Attached:    d.nonnegativeAt(idxSessionAttached, "session_attached"),
+		WindowCount: d.nonnegativeAt(idxSessionWindows, "session_windows"),
 		Group:       group,
 		h:           s.newHandle(string(sid), ObjectKindSession, id),
 	}
@@ -195,40 +336,48 @@ func (s *Server) decodeWindow(
 	m map[string]string,
 	expected *ServerIdentity,
 ) (WindowInfo, WindowLinkInfo, error) {
-	d, id := s.decoder(m, "window", expected)
+	return s.decodeWindowRecord(rawRecord{raw: m}, expected)
+}
 
-	wid := WindowID(d.str("window_id"))
+func (s *Server) decodeWindowRecord(
+	rec rawRecord,
+	expected *ServerIdentity,
+) (WindowInfo, WindowLinkInfo, error) {
+	d, id := s.decoderForRecord(rec, "window", expected)
+
+	wid := WindowID(d.at(idxWindowID, "window_id"))
 	if !wid.Valid() {
 		d.fail("window_id", wire.ErrRecord)
 	}
 
-	sid := SessionID(d.str("session_id"))
+	sid := SessionID(d.at(idxWindowSessionID, "session_id"))
 	if !sid.Valid() {
 		d.fail("session_id", wire.ErrRecord)
 	}
 
+	wname := d.at(idxWindowName, "window_name")
 	wh := s.newHandle(string(wid), ObjectKindWindow, id)
 	v := WindowInfo{
-		rawRecord: rawRecord{raw: m},
+		rawRecord: rec,
 		ID:        wid,
-		Name:      d.str("window_name"),
-		Width:     d.nonnegative("window_width"),
-		Height:    d.nonnegative("window_height"),
-		PaneCount: d.nonnegative("window_panes"),
-		Layout:    Layout(d.str("window_layout")),
-		Zoomed:    d.boolean("window_zoomed_flag"),
+		Name:      wname,
+		Width:     d.nonnegativeAt(idxWindowWidth, "window_width"),
+		Height:    d.nonnegativeAt(idxWindowHeight, "window_height"),
+		PaneCount: d.nonnegativeAt(idxWindowPanes, "window_panes"),
+		Layout:    Layout(d.at(idxWindowLayout, "window_layout")),
+		Zoomed:    d.booleanAt(idxWindowZoomedFlag, "window_zoomed_flag"),
 		h:         wh,
 	}
 
-	windex := d.nonnegative("window_index")
+	windex := d.nonnegativeAt(idxWindowIndex, "window_index")
 	l := WindowLinkInfo{
-		rawRecord:  rawRecord{raw: m},
+		rawRecord:  rec,
 		SessionID:  sid,
 		WindowID:   wid,
-		WindowName: d.str("window_name"),
+		WindowName: wname,
 		Index:      windex,
-		Active:     d.boolean("window_active"),
-		Flags:      d.str("window_flags"),
+		Active:     d.booleanAt(idxWindowActive, "window_active"),
+		Flags:      d.at(idxWindowFlags, "window_flags"),
 		link:       WindowLink{h: wh, session: sid, index: windex},
 	}
 
@@ -240,62 +389,66 @@ func (s *Server) decodeWindow(
 }
 
 func (s *Server) decodePane(m map[string]string, expected *ServerIdentity) (PaneInfo, error) {
-	d, id := s.decoder(m, "pane", expected)
+	return s.decodePaneRecord(rawRecord{raw: m}, expected)
+}
 
-	paneID := PaneID(d.str("pane_id"))
+func (s *Server) decodePaneRecord(rec rawRecord, expected *ServerIdentity) (PaneInfo, error) {
+	d, id := s.decoderForRecord(rec, "pane", expected)
+
+	paneID := PaneID(d.at(idxPaneID, "pane_id"))
 	if !paneID.Valid() {
 		d.fail("pane_id", wire.ErrRecord)
 	}
 
-	wid := WindowID(d.str("window_id"))
+	wid := WindowID(d.at(idxPaneWindowID, "window_id"))
 	if !wid.Valid() {
 		d.fail("window_id", wire.ErrRecord)
 	}
 
-	dead := d.boolean("pane_dead")
+	dead := d.booleanAt(idxPaneDead, "pane_dead")
 
 	deadStatus := UnavailableValue[int]()
-	if dead && d.str("pane_dead_status") != "" {
-		deadStatus = PresentValue(d.integer("pane_dead_status"))
+	if dead && d.at(idxPaneDeadStatus, "pane_dead_status") != "" {
+		deadStatus = PresentValue(d.integerAt(idxPaneDeadStatus, "pane_dead_status"))
 	}
 
-	inMode := d.nonnegative("pane_in_mode") > 0
+	inMode := d.nonnegativeAt(idxPaneInMode, "pane_in_mode") > 0
 
 	mode := PresentValue("")
 	if inMode {
-		mode = PresentValue(d.str("pane_mode"))
+		mode = PresentValue(d.at(idxPaneMode, "pane_mode"))
 	}
 
 	selectionVal := decodePaneSelection(d, inMode)
-	pCtx := decodePaneContext(d, m)
+	pCtx := decodePaneContext(d)
 
 	v := PaneInfo{
-		rawRecord:      rawRecord{raw: m},
+		rawRecord:      rec,
 		ID:             paneID,
 		WindowID:       wid,
 		SessionID:      pCtx.sessionID,
 		SessionName:    pCtx.sessionName,
 		WindowName:     pCtx.windowName,
 		WindowIndex:    pCtx.windowIndex,
-		Index:          d.nonnegative("pane_index"),
-		Title:          d.str("pane_title"),
-		CurrentPath:    d.str("pane_current_path"),
-		CurrentCommand: d.str("pane_current_command"),
-		PID:            d.optionalNonnegative("pane_pid"),
-		TTY:            d.str("pane_tty"),
-		Width:          d.nonnegative("pane_width"),
-		Height:         d.nonnegative("pane_height"),
-		Left:           d.nonnegative("pane_left"),
-		Top:            d.nonnegative("pane_top"),
-		Active:         d.boolean("pane_active"),
-		HistorySize:    d.nonnegative("history_size"),
-		Alternate:      d.boolean("alternate_on"),
+		Index:          d.nonnegativeAt(idxPaneIndex, "pane_index"),
+		Title:          d.at(idxPaneTitle, "pane_title"),
+		CurrentPath:    d.at(idxPaneCurrentPath, "pane_current_path"),
+		CurrentCommand: d.at(idxPaneCurrentCommand, "pane_current_command"),
+		PID:            d.optionalNonnegativeAt(idxPanePID, "pane_pid"),
+		TTY:            d.at(idxPaneTTY, "pane_tty"),
+		Width:          d.nonnegativeAt(idxPaneWidth, "pane_width"),
+		Height:         d.nonnegativeAt(idxPaneHeight, "pane_height"),
+		Left:           d.nonnegativeAt(idxPaneLeft, "pane_left"),
+		Top:            d.nonnegativeAt(idxPaneTop, "pane_top"),
+		Active:         d.booleanAt(idxPaneActive, "pane_active"),
+		HistorySize:    d.nonnegativeAt(idxPaneHistorySize, "history_size"),
+		Alternate:      d.booleanAt(idxPaneAlternateOn, "alternate_on"),
 		Dead:           dead,
 		DeadStatus:     deadStatus,
 		Mode:           mode,
 		Selection:      selectionVal,
-		CursorX:        d.nonnegative("cursor_x"),
-		CursorY:        d.nonnegative("cursor_y"),
+		CursorX:        d.nonnegativeAt(idxPaneCursorX, "cursor_x"),
+		CursorY:        d.nonnegativeAt(idxPaneCursorY, "cursor_y"),
 		h:              s.newHandle(string(paneID), ObjectKindPane, id),
 	}
 
@@ -307,22 +460,22 @@ func (s *Server) decodePane(m map[string]string, expected *ServerIdentity) (Pane
 }
 
 func decodePaneSelection(d *recordDecoder, inMode bool) Value[SelectionInfo] {
-	selection := d.str("selection_present")
-	if inMode && selection != "" && d.boolean("selection_present") {
+	selection := d.at(idxPaneSelectionPresent, "selection_present")
+	if inMode && selection != "" && d.booleanAt(idxPaneSelectionPresent, "selection_present") {
 		return PresentValue(SelectionInfo{
-			StartX:         d.nonnegative("selection_start_x"),
-			StartY:         d.nonnegative("selection_start_y"),
-			EndX:           d.nonnegative("selection_end_x"),
-			EndY:           d.nonnegative("selection_end_y"),
-			Rectangle:      d.boolean("rectangle_toggle"),
-			ScrollPosition: d.nonnegative("scroll_position"),
+			StartX:         d.nonnegativeAt(idxPaneSelectionStartX, "selection_start_x"),
+			StartY:         d.nonnegativeAt(idxPaneSelectionStartY, "selection_start_y"),
+			EndX:           d.nonnegativeAt(idxPaneSelectionEndX, "selection_end_x"),
+			EndY:           d.nonnegativeAt(idxPaneSelectionEndY, "selection_end_y"),
+			Rectangle:      d.booleanAt(idxPaneRectangleToggle, "rectangle_toggle"),
+			ScrollPosition: d.nonnegativeAt(idxPaneScrollPosition, "scroll_position"),
 		})
 	}
 
 	return UnavailableValue[SelectionInfo]()
 }
 
-func decodePaneContext(d *recordDecoder, m map[string]string) paneContext {
+func decodePaneContext(d *recordDecoder) paneContext {
 	paneCtx := paneContext{
 		sessionID:   UnavailableValue[SessionID](),
 		sessionName: UnavailableValue[string](),
@@ -330,7 +483,7 @@ func decodePaneContext(d *recordDecoder, m map[string]string) paneContext {
 		windowIndex: UnavailableValue[int](),
 	}
 
-	if sid := d.str("session_id"); sid != "" {
+	if sid := d.at(idxPaneSessionID, "session_id"); sid != "" {
 		if !SessionID(sid).Valid() {
 			d.fail("session_id", wire.ErrRecord)
 		}
@@ -338,15 +491,15 @@ func decodePaneContext(d *recordDecoder, m map[string]string) paneContext {
 		paneCtx.sessionID = PresentValue(SessionID(sid))
 	}
 
-	if sname, ok := m["session_name"]; ok && sname != "" {
+	if sname, ok := d.optionalAt(idxPaneSessionName, "session_name"); ok && sname != "" {
 		paneCtx.sessionName = PresentValue(sname)
 	}
 
-	if wname, ok := m["window_name"]; ok && wname != "" {
+	if wname, ok := d.optionalAt(idxPaneWindowName, "window_name"); ok && wname != "" {
 		paneCtx.windowName = PresentValue(wname)
 	}
 
-	if windex, ok := m["window_index"]; ok && windex != "" {
+	if windex, ok := d.optionalAt(idxPaneWindowIndex, "window_index"); ok && windex != "" {
 		if idx, err := strconv.Atoi(windex); err == nil && idx >= 0 {
 			paneCtx.windowIndex = PresentValue(idx)
 		}
@@ -355,22 +508,26 @@ func decodePaneContext(d *recordDecoder, m map[string]string) paneContext {
 	return paneCtx
 }
 
-func (s *Server) decodeClient(m map[string]string, expected *ServerIdentity) (ClientInfo, error) {
-	d, id := s.decoder(m, "client", expected)
+func (s *Server) decodeClient(m map[string]string) (ClientInfo, error) {
+	return s.decodeClientRecord(rawRecord{raw: m}, nil)
+}
 
-	cname := ClientName(d.str("client_name"))
+func (s *Server) decodeClientRecord(rec rawRecord, expected *ServerIdentity) (ClientInfo, error) {
+	d, id := s.decoderForRecord(rec, "client", expected)
+
+	cname := ClientName(d.at(idxClientName, "client_name"))
 	if !cname.Valid() {
 		d.fail("client_name", wire.ErrRecord)
 	}
 
 	flags := []string{}
-	if f := d.str("client_flags"); f != "" {
+	if f := d.at(idxClientFlags, "client_flags"); f != "" {
 		flags = strings.Split(f, ",")
 	}
 
 	sessionID := UnavailableValue[SessionID]()
 
-	if sid := d.str("session_id"); sid != "" {
+	if sid := d.at(idxClientSessionID, "session_id"); sid != "" {
 		if !SessionID(sid).Valid() {
 			d.fail("session_id", wire.ErrRecord)
 		}
@@ -378,31 +535,31 @@ func (s *Server) decodeClient(m map[string]string, expected *ServerIdentity) (Cl
 		sessionID = PresentValue(SessionID(sid))
 	}
 
-	cpid := d.nonnegative("client_pid")
-	created := d.timestamp("client_created")
+	cpid := d.nonnegativeAt(idxClientPID, "client_pid")
+	created := d.timestampAt(idxClientCreated, "client_created")
 	ch := s.newHandle(string(cname), ObjectKindClient, id)
 	ch.client = clientCheck{name: cname, pid: cpid, created: created.Unix()}
 
-	control := d.boolean("client_control_mode")
-	dimension := func(field string) int {
+	control := d.booleanAt(idxClientControlMode, "client_control_mode")
+	dimension := func(index int, field string) int {
 		// Control clients without terminal geometry may omit a dimension.
-		if control && d.str(field) == "" {
+		if control && d.at(index, field) == "" {
 			return 0
 		}
 
-		return d.nonnegative(field)
+		return d.nonnegativeAt(index, field)
 	}
 	v := ClientInfo{
-		rawRecord: rawRecord{raw: m},
+		rawRecord: rec,
 		Name:      cname,
-		TTY:       d.str("client_tty"),
+		TTY:       d.at(idxClientTTY, "client_tty"),
 		PID:       cpid,
 		Created:   created,
-		Activity:  d.timestamp("client_activity"),
-		Width:     dimension("client_width"),
-		Height:    dimension("client_height"),
+		Activity:  d.timestampAt(idxClientActivity, "client_activity"),
+		Width:     dimension(idxClientWidth, "client_width"),
+		Height:    dimension(idxClientHeight, "client_height"),
 		Control:   control,
-		ReadOnly:  d.boolean("client_readonly"),
+		ReadOnly:  d.booleanAt(idxClientReadOnly, "client_readonly"),
 		Flags:     flags,
 		SessionID: sessionID,
 		h:         ch,

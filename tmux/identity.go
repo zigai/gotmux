@@ -14,6 +14,7 @@ const (
 	guardServerChanged = "TGO-GUARD-1:server-changed\n"
 	guardLinkChanged   = "TGO-GUARD-1:link-changed\n"
 	guardClientChanged = "TGO-GUARD-1:client-changed\n"
+	guardPaneChanged   = "TGO-GUARD-1:pane-changed\n"
 )
 
 // ServerIdentity captures the runtime identity of a specific tmux daemon instance.
@@ -51,17 +52,58 @@ type clientCheck struct {
 	name    ClientName
 	pid     int
 	created int64
+	//exhaustruct:optional
+	requireWritable bool
+	//exhaustruct:optional
+	allowControl bool
+	//exhaustruct:optional
+	sessionID SessionID
 }
+
+type paneCheck struct {
+	id        PaneID
+	windowID  WindowID
+	sessionID SessionID
+	pid       int
+	tty       string
+	dead      bool
+}
+
 type guard struct {
+	//exhaustruct:optional
 	identity ServerIdentity
+	//exhaustruct:optional
+	versionOnly bool
 	//exhaustruct:optional
 	links []linkCheck
 	//exhaustruct:optional
 	clients []clientCheck
+	//exhaustruct:optional
+	panes []paneCheck
 }
 
 func newGuard(id ServerIdentity) *guard {
 	return &guard{identity: id}
+}
+
+func versionGuard() *guard {
+	return &guard{versionOnly: true}
+}
+
+func (s *Server) serverGuard() *guard {
+	if s.bound != nil {
+		return newGuard(*s.bound)
+	}
+
+	if s.lifetime != nil {
+		return newGuard(s.lifetime.verified().Identity)
+	}
+
+	if s.conn != nil {
+		return newGuard(s.conn.verified().Identity)
+	}
+
+	return versionGuard()
 }
 
 // Equal reports whether two identities describe the exact same daemon lifetime
@@ -89,13 +131,35 @@ func (i ServerIdentity) isZero() bool {
 		i.Generation == 0
 }
 
+func needsFormatEscape(b byte) bool {
+	return b == '#' || b == '{' || b == '}' || b == ',' || b == ':' || b == '%'
+}
+
 // formatBytes encodes syntax-bearing bytes as expansions and preserves other bytes.
-// Braces, commas, #, and arbitrary non-NUL bytes cannot alter a comparison.
+// Braces, commas, #, colons, %, and arbitrary non-NUL bytes cannot alter a comparison.
 func formatBytes(s string) string {
-	var b strings.Builder
+	first := -1
 
 	for i := range len(s) {
-		if s[i] < ' ' || s[i] > '~' {
+		if needsFormatEscape(s[i]) {
+			first = i
+			break
+		}
+	}
+
+	if first < 0 {
+		return s
+	}
+
+	const formatEscapePadding = 16
+
+	var b strings.Builder
+
+	b.Grow(len(s) + formatEscapePadding)
+	b.WriteString(s[:first])
+
+	for i := first; i < len(s); i++ {
+		if !needsFormatEscape(s[i]) {
 			b.WriteByte(s[i])
 			continue
 		}
@@ -150,17 +214,78 @@ func conditionNode(condition string, yes []wireNode, no []wireNode, target strin
 	return n
 }
 
+func clientCheckCondition(c clientCheck) string {
+	cond := andFormat(
+		eqFormat("client_name", string(c.name)),
+		andFormat(
+			eqFormat("client_pid", strconv.Itoa(c.pid)),
+			eqFormat("client_created", strconv.FormatInt(c.created, 10)),
+		),
+	)
+	if c.requireWritable {
+		cond = andFormat(cond, eqFormat("client_readonly", "0"))
+		if !c.allowControl {
+			cond = andFormat(cond, eqFormat("client_control_mode", "0"))
+		}
+
+		if c.sessionID != "" {
+			cond = andFormat(cond, eqFormat("session_id", string(c.sessionID)))
+		}
+	}
+
+	return cond
+}
+
+func paneCheckCondition(p paneCheck) string {
+	cond := andFormat(
+		eqFormat("pane_id", string(p.id)),
+		eqFormat("window_id", string(p.windowID)),
+	)
+
+	deadVal := "0"
+	if p.dead {
+		deadVal = "1"
+	}
+
+	cond = andFormat(cond, eqFormat("pane_dead", deadVal))
+
+	if p.pid > 0 {
+		cond = andFormat(cond, eqFormat("pane_pid", strconv.Itoa(p.pid)))
+	}
+
+	if p.tty != "" {
+		cond = andFormat(cond, eqFormat("pane_tty", p.tty))
+	}
+
+	return cond
+}
+
 func (g *guard) wrap(p plan) plan {
 	nodes := append([]wireNode{markerNode(guardOK)}, p.nodes...)
 
-	for _, c := range slices.Backward(g.clients) {
-		cond := andFormat(
-			eqFormat("client_name", string(c.name)),
-			andFormat(
-				eqFormat("client_pid", strconv.Itoa(c.pid)),
-				eqFormat("client_created", strconv.FormatInt(c.created, 10)),
+	for _, pCheck := range slices.Backward(g.panes) {
+		cond := paneCheckCondition(pCheck)
+		target := string(pCheck.id)
+
+		if pCheck.sessionID != "" {
+			// Evaluate inside the observed session so linked windows do not resolve
+			// through a different session context.
+			cond = "#{W:#{P:#{?" + cond + ",1,}}}"
+			target = string(pCheck.sessionID) + ":"
+		}
+
+		nodes = []wireNode{
+			conditionNode(
+				cond,
+				nodes,
+				[]wireNode{markerNode(guardPaneChanged)},
+				target,
 			),
-		)
+		}
+	}
+
+	for _, c := range slices.Backward(g.clients) {
+		cond := clientCheckCondition(c)
 		// L: iterates clients in the answering daemon, not an arbitrary current client.
 		cond = "#{L:#{?" + cond + ",1,}}"
 		nodes = []wireNode{
@@ -186,6 +311,19 @@ func (g *guard) wrap(p plan) plan {
 		}
 	}
 
+	if g.versionOnly {
+		p.nodes = []wireNode{
+			conditionNode(
+				startupVersionCondition(),
+				nodes,
+				[]wireNode{markerNode(unsupportedStartupVersion)},
+				"",
+			),
+		}
+
+		return p
+	}
+
 	p.nodes = []wireNode{
 		conditionNode(
 			g.identity.condition(),
@@ -206,6 +344,8 @@ func (g *guard) unwrap(r Result, err error) (Result, error) {
 		{guardServerChanged, ErrServerChanged},
 		{guardLinkChanged, ErrLinkChanged},
 		{guardClientChanged, ErrClientChanged},
+		{guardPaneChanged, ErrPaneChanged},
+		{unsupportedStartupVersion, unsupported("tmux version (requires 3.6+)")},
 	}
 	for _, c := range cases {
 		if bytes.HasPrefix(r.Stdout, []byte(c.prefix)) {
@@ -222,7 +362,7 @@ func (g *guard) unwrap(r Result, err error) (Result, error) {
 	}
 
 	if bytes.HasPrefix(r.Stdout, []byte(guardOK)) {
-		r.Stdout = bytes.Clone(r.Stdout[len(guardOK):])
+		r.Stdout = slices.Clip(r.Stdout[len(guardOK):])
 
 		if err != nil {
 			if ce, ok := errors.AsType[*CommandError](err); ok {
@@ -234,6 +374,16 @@ func (g *guard) unwrap(r Result, err error) (Result, error) {
 	}
 
 	if err != nil {
+		if len(g.panes) > 0 && errors.Is(err, ErrNotFound) {
+			return r, &CommandError{
+				Command: "guard",
+				Result:  cloneResult(r),
+				Outcome: notSentOutcome(),
+				Timeout: TimeoutSourceNone,
+				Err:     errors.Join(ErrPaneChanged, err),
+			}
+		}
+
 		if len(g.links) > 0 && errors.Is(err, ErrNotFound) {
 			return r, &CommandError{
 				Command: "guard",

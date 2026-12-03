@@ -81,12 +81,14 @@ func (s *Server) executeProcess(
 		return result, nil
 	}
 
-	if klass := classifyStderr(result.Stderr); klass != nil {
+	klass := classifyStderr(result.Stderr)
+	if klass != nil {
 		err = errors.Join(klass, err)
 	}
 
 	effect := EffectNotSent
-	if started {
+	if started &&
+		(len(result.Stdout) > 0 || (!errors.Is(klass, ErrNoServer) && !errors.Is(klass, os.ErrPermission))) {
 		effect = EffectUnknown
 	}
 
@@ -285,7 +287,10 @@ func (s *Server) dispatchPlan(
 		return failedResult(), err
 	}
 
-	args = append(s.baseArgs(p.allowStart), args...)
+	base := s.baseArgs(p.allowStart)
+	fullArgs := make([]string, 0, len(base)+len(args))
+	fullArgs = append(fullArgs, base...)
+	fullArgs = append(fullArgs, args...)
 
-	return s.executeProcess(ctx, op, args, input)
+	return s.executeProcess(ctx, op, fullArgs, input)
 }

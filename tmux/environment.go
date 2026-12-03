@@ -297,25 +297,17 @@ func (scope EnvironmentScope) Remove(ctx context.Context, name string) error {
 	return scope.change(ctx, name, "", "-r", "EnvironmentScope.Remove")
 }
 
-func (scope EnvironmentScope) change(
-	ctx context.Context,
+func setEnvironmentArgs(
+	scopeArgs []string,
 	name string,
 	value string,
 	flag string,
-	opName string,
-) error {
+) ([]string, error) {
 	if !storedEnvName(name) || !wire.ValidString(value) {
-		return opError(opName, invalid("environment entry"))
+		return nil, invalid("environment entry")
 	}
 
-	opCtx, op, g, err := scope.target.prepare(ctx)
-	if err != nil {
-		return opError(opName, err)
-	}
-	defer op.close()
-
-	args := scope.base()
-
+	args := append([]string{}, scopeArgs...)
 	if flag != "" {
 		args = append(args, flag)
 	}
@@ -324,6 +316,27 @@ func (scope EnvironmentScope) change(
 	if flag != "-u" && flag != "-r" {
 		args = append(args, value)
 	}
+
+	return args, nil
+}
+
+func (scope EnvironmentScope) change(
+	ctx context.Context,
+	name string,
+	value string,
+	flag string,
+	opName string,
+) error {
+	args, err := setEnvironmentArgs(scope.base(), name, value, flag)
+	if err != nil {
+		return opError(opName, err)
+	}
+
+	opCtx, op, g, err := scope.target.prepare(ctx)
+	if err != nil {
+		return opError(opName, err)
+	}
+	defer op.close()
 
 	_, err = scope.target.server.execute(
 		opCtx,

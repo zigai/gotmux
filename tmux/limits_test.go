@@ -214,13 +214,11 @@ func TestOutputLimitAfterStartIsUnknown(t *testing.T) {
 }
 
 func TestOutputLimitIsSharedAcrossSteps(t *testing.T) {
-	// The probe answers with an identity record; the guarded command then prints
+	// The probe answers with an identity record; the guarded array update then prints
 	// 150 bytes. Each step fits OutputBytes alone, but together they exceed it.
-	var probe []byte
-
 	s, dir := standInServer(t, limitsWith(0, 0, 0, 0), func(dir string) string {
 		return `case "$*" in
-*kill-server*) head -c 150 /dev/zero | tr '\0' x ;;
+*set-option*) head -c 150 /dev/zero | tr '\0' x ;;
 *) cat '` + filepath.Join(dir, "probe") + `' ;;
 esac
 `
@@ -233,7 +231,7 @@ esac
 		values[i] = m[f]
 	}
 
-	probe = wire.EncodeRecord(values)
+	probe := wire.EncodeRecord(values)
 	if err := os.WriteFile(filepath.Join(dir, "probe"), probe, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -261,8 +259,16 @@ esac
 		t.Fatal(err)
 	}
 
-	if err := limited.Kill(context.Background()); !errors.Is(err, ErrOutputLimit) {
-		t.Fatalf("probe plus command output exceeded OutputBytes: got %v, want ErrOutputLimit", err)
+	updates := []ArrayUpdate{
+		{Index: 0, Value: "a", Unset: false},
+		{Index: 1, Value: "b", Unset: false},
+	}
+	if _, err := limited.Options().
+		UpdateArray(context.Background(), "terminal-features", updates); !errors.Is(
+		err,
+		ErrOutputLimit,
+	) {
+		t.Fatalf("combined step output exceeded OutputBytes: got %v, want ErrOutputLimit", err)
 	}
 }
 

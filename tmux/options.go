@@ -149,13 +149,7 @@ func (t optionTarget) prepare(ctx context.Context) (context.Context, *operation,
 		return opCtx, op, t.h.guard(), nil
 	}
 
-	info, err := t.server.verifiedInfo(opCtx, op)
-	if err != nil {
-		op.close()
-		return nil, nil, nil, err
-	}
-
-	return opCtx, op, newGuard(info.Identity), nil
+	return opCtx, op, t.server.serverGuard(), nil
 }
 
 func (t optionTarget) args() []string {
@@ -218,31 +212,6 @@ func userOptionName(name string) bool {
 	return err == nil && strings.HasPrefix(base, "@") && len(base) > 1
 }
 
-// Named output distinguishes scalars from arrays and rejects abbreviated names.
-// Tmux quotes string values; ParseWords preserves their bytes without evaluation.
-func (t optionTarget) readScalar(
-	ctx context.Context,
-	label string,
-	op *operation,
-	g *guard,
-	name string,
-	inherited bool,
-) (Value[string], error) {
-	args := append(t.args(), "-q")
-	if inherited {
-		args = append(args, "-A")
-	}
-
-	args = append(args, "--", name)
-
-	r, err := t.server.execute(ctx, op, plainPlan(command("show-options", args...)), g, nil)
-	if err != nil {
-		return Value[string]{}, err
-	}
-
-	return decodeScalarOption(label, name, r.Stdout)
-}
-
 func decodeScalarOption(label string, name string, data []byte) (Value[string], error) {
 	if len(data) == 0 {
 		return UnavailableValue[string](), nil
@@ -284,12 +253,36 @@ func (t optionTarget) read(
 	}
 	defer op.close()
 
-	local, err := t.readScalar(opCtx, label, op, g, name, false)
+	localArgs := append(t.args(), "-q", "--", name)
+	effectiveArgs := append(t.args(), "-q", "-A", "--", name)
+	p := plan{
+		nodes: []wireNode{
+			leaf(command("show-options", localArgs...)),
+			leaf(command("display-message", "-p", readBoundary)),
+			leaf(command("show-options", effectiveArgs...)),
+		},
+		mode:       replyRaw,
+		allowStart: false,
+	}
+
+	r, err := t.server.execute(opCtx, op, p, g, nil)
 	if err != nil {
 		return OptionValue[string]{}, opError(label, err)
 	}
 
-	effective, err := t.readScalar(opCtx, label, op, g, name, true)
+	const scalarReadSections = 2
+
+	sections, ok := splitBoundarySections(r.Stdout, scalarReadSections)
+	if !ok {
+		return OptionValue[string]{}, afterError(label, decodeError("option", name, ErrProtocol))
+	}
+
+	local, err := decodeScalarOption(label, name, sections[0])
+	if err != nil {
+		return OptionValue[string]{}, opError(label, err)
+	}
+
+	effective, err := decodeScalarOption(label, name, sections[1])
 	if err != nil {
 		return OptionValue[string]{}, opError(label, err)
 	}
@@ -341,28 +334,17 @@ func (t optionTarget) localOrigin(name string) Value[Scope] {
 	return PresentValue(scope)
 }
 
-func (t optionTarget) setWith(
-	ctx context.Context,
-	label string,
-	name string,
-	opts SetOptionOptions,
-) error {
+func setOptionArgs(scopeArgs []string, name string, opts SetOptionOptions) ([]string, error) {
 	if !validOptionName(name) {
-		return opError(label, invalid("option name"))
+		return nil, invalid("option name")
 	}
 
 	val, hasValue := opts.Value.Get()
 	if hasValue && !wire.ValidString(val) {
-		return opError(label, invalid("option value"))
+		return nil, invalid("option value")
 	}
 
-	opCtx, op, g, err := t.prepare(ctx)
-	if err != nil {
-		return opError(label, err)
-	}
-	defer op.close()
-
-	args := t.args()
+	args := append([]string{}, scopeArgs...)
 
 	if opts.Append {
 		args = append(args, "-a")
@@ -381,6 +363,43 @@ func (t optionTarget) setWith(
 		args = append(args, val)
 	}
 
+	return args, nil
+}
+
+func unsetOptionArgs(scopeArgs []string, name string, opts UnsetOptionOptions) ([]string, error) {
+	if !validOptionName(name) {
+		return nil, invalid("option name")
+	}
+
+	args := append([]string{}, scopeArgs...)
+	if opts.Cascade {
+		args = append(args, "-U")
+	} else {
+		args = append(args, "-u")
+	}
+
+	args = append(args, "--", name)
+
+	return args, nil
+}
+
+func (t optionTarget) setWith(
+	ctx context.Context,
+	label string,
+	name string,
+	opts SetOptionOptions,
+) error {
+	args, err := setOptionArgs(t.args(), name, opts)
+	if err != nil {
+		return opError(label, err)
+	}
+
+	opCtx, op, g, err := t.prepare(ctx)
+	if err != nil {
+		return opError(label, err)
+	}
+	defer op.close()
+
 	_, err = t.server.execute(opCtx, op, emptyPlan(command("set-option", args...)), g, nil)
 
 	return opError(label, err)
@@ -392,8 +411,9 @@ func (t optionTarget) unsetWith(
 	name string,
 	opts UnsetOptionOptions,
 ) error {
-	if !validOptionName(name) {
-		return opError(label, invalid("option name"))
+	args, err := unsetOptionArgs(t.args(), name, opts)
+	if err != nil {
+		return opError(label, err)
 	}
 
 	opCtx, op, g, err := t.prepare(ctx)
@@ -401,15 +421,6 @@ func (t optionTarget) unsetWith(
 		return opError(label, err)
 	}
 	defer op.close()
-
-	args := t.args()
-	if opts.Cascade {
-		args = append(args, "-U")
-	} else {
-		args = append(args, "-u")
-	}
-
-	args = append(args, "--", name)
 
 	_, err = t.server.execute(opCtx, op, emptyPlan(command("set-option", args...)), g, nil)
 
@@ -456,9 +467,13 @@ func (t optionTarget) list(
 		return nil, opError(label, err)
 	}
 
+	return parseOptionList(r.Stdout), nil
+}
+
+func parseOptionList(stdout []byte) []OptionEntry {
 	var out []OptionEntry
 
-	for line := range bytes.SplitSeq(bytes.TrimSuffix(r.Stdout, []byte{'\n'}), []byte{'\n'}) {
+	for line := range bytes.SplitSeq(bytes.TrimSuffix(stdout, []byte{'\n'}), []byte{'\n'}) {
 		if len(line) == 0 {
 			continue
 		}
@@ -488,7 +503,7 @@ func (t optionTarget) list(
 		})
 	}
 
-	return out, nil
+	return out
 }
 
 func userSetWith(
@@ -709,6 +724,19 @@ func (t optionTarget) updateArray(
 		return result, opError(label, err)
 	}
 	defer op.close()
+
+	if t.h.server == nil && len(owned) != 1 {
+		info, verErr := t.server.verifiedInfo(opCtx, op)
+		if verErr != nil {
+			return result, opError(label, verErr)
+		}
+
+		if len(owned) == 0 {
+			return result, nil
+		}
+
+		g = newGuard(info.Identity)
+	}
 
 	steps := make([]StepOutcome, len(owned))
 	for i := range steps {

@@ -3,8 +3,13 @@
 package test
 
 import (
+	"bytes"
+	"context"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/zigai/gotmux/tmux"
 )
@@ -160,4 +165,454 @@ func TestBatchControlModeAndServerRestartGuard(t *testing.T) {
 	if !errors.Is(err, tmux.ErrServerChanged) {
 		t.Fatalf("restarted server Batch.Run err = %v, want ErrServerChanged", err)
 	}
+}
+
+func TestIntegrationExpandedBatchAndRead(t *testing.T) {
+	t.Parallel()
+
+	srv, sess, ctx := apiFixture(t)
+
+	links, err := sess.Windows(ctx)
+	if err != nil || len(links) == 0 {
+		t.Fatalf("Windows = %v, %v", links, err)
+	}
+
+	win := links[0].Window()
+
+	panes, err := win.Panes(ctx)
+	if err != nil || len(panes) == 0 {
+		t.Fatalf("Panes = %v, %v", panes, err)
+	}
+
+	paneInfo := panes[0]
+	pane := paneInfo.Handle()
+
+	buf, err := tmux.NamedBuffer("batch-io")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	multilineEnv := "line1\nTGO1:0:\nline2"
+
+	if err := srv.Batch().
+		GuardPane(paneInfo).
+		SetSessionUserOption(sess, "@s_opt", "sess-val").
+		SetWindowUserOption(win, "@w_opt", "win-val").
+		SetPaneUserOption(pane, "@p_opt", "pane-val").
+		SetServerEnvironment("BATCH_GLOBAL", multilineEnv).
+		SetSessionEnvironment(sess, "BATCH_SESS", "session-env-val").
+		SetPaneTitle(pane, "batch-title").
+		WriteBuffer(buf, []byte("buffer-payload")).
+		Run(ctx); err != nil {
+		t.Fatalf("expanded Batch.Run: %v", err)
+	}
+
+	res, err := srv.Read(ctx, tmux.ReadRequest{
+		Buffers: true,
+		Records: []tmux.RecordQuery{
+			{Kind: tmux.ObjectKindPane, Fields: []string{"pane_id", "pane_title"}},
+		},
+		Options: []tmux.OptionReadRequest{
+			{Session: sess, Name: "@s_opt"},
+			{Window: win, Name: "@w_opt"},
+			{Pane: pane, Name: "@p_opt"},
+		},
+		OptionLists: []tmux.OptionListRequest{
+			{Session: sess},
+			{Window: win},
+			{Pane: pane},
+		},
+		Environments: []tmux.EnvironmentReadRequest{
+			{Scope: tmux.ScopeGlobalSession},
+			{Session: sess},
+		},
+	})
+	if err != nil {
+		t.Fatalf("expanded Server.Read: %v", err)
+	}
+
+	if !slices.ContainsFunc(res.Buffers, func(b tmux.BufferInfo) bool {
+		return b.Name == "batch-io" && b.Size == len("buffer-payload")
+	}) {
+		t.Fatalf("Buffers missing batch-io: %+v", res.Buffers)
+	}
+
+	if len(res.Records) != 1 || len(res.Records[0].Rows) != 1 ||
+		res.Records[0].Rows[0]["pane_title"] != "batch-title" {
+		t.Fatalf("Records = %+v, want pane_title=batch-title", res.Records)
+	}
+
+	if len(res.Options) != 3 {
+		t.Fatalf("Options len = %d, want 3", len(res.Options))
+	}
+
+	for i, want := range []string{"sess-val", "win-val", "pane-val"} {
+		if got, ok := res.Options[i].Local.Get(); !ok || got != want {
+			t.Fatalf("Options[%d].Local = (%q, %v), want (%q, true)", i, got, ok, want)
+		}
+	}
+
+	if len(res.OptionLists) != 3 ||
+		!slices.ContainsFunc(
+			res.OptionLists[0],
+			func(e tmux.OptionEntry) bool { return e.Name == "@s_opt" },
+		) ||
+		!slices.ContainsFunc(
+			res.OptionLists[1],
+			func(e tmux.OptionEntry) bool { return e.Name == "@w_opt" },
+		) ||
+		!slices.ContainsFunc(
+			res.OptionLists[2],
+			func(e tmux.OptionEntry) bool { return e.Name == "@p_opt" },
+		) {
+		t.Fatalf("OptionLists missing expected entries: %+v", res.OptionLists)
+	}
+
+	if len(res.Environments) != 2 {
+		t.Fatalf("Environments len = %d, want 2", len(res.Environments))
+	}
+
+	if !slices.ContainsFunc(res.Environments[0], func(e tmux.EnvironmentEntry) bool {
+		v, ok := e.Value.Value.Get()
+
+		return e.Name == "BATCH_GLOBAL" && ok && v == multilineEnv
+	}) {
+		t.Fatalf("global environment missing multiline entry: %+v", res.Environments[0])
+	}
+
+	if !slices.ContainsFunc(res.Environments[1], func(e tmux.EnvironmentEntry) bool {
+		v, ok := e.Value.Value.Get()
+
+		return e.Name == "BATCH_SESS" && ok && v == "session-env-val"
+	}) {
+		t.Fatalf("session environment missing BATCH_SESS: %+v", res.Environments[1])
+	}
+
+	// CapturePanes with OmitTitle skips pane_title query while keeping pane body intact.
+	if err := pane.SendText(ctx, "printf 'CAPTURE_OMIT_TITLE_OK\\n'\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	var captures []tmux.PaneCapture
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		captures, err = srv.CapturePanes(
+			ctx,
+			[]tmux.Pane{pane},
+			tmux.CaptureOptions{OmitTitle: true},
+		)
+		if err != nil || len(captures) != 1 || captures[0].Err != nil {
+			t.Fatalf("CapturePanes(OmitTitle) = %+v, %v", captures, err)
+		}
+
+		if bytes.Contains(captures[0].Output, []byte("CAPTURE_OMIT_TITLE_OK")) {
+			break
+		}
+
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	if !bytes.Contains(captures[0].Output, []byte("CAPTURE_OMIT_TITLE_OK")) {
+		t.Fatalf(
+			"CapturePanes(OmitTitle) Output = %q, want CAPTURE_OMIT_TITLE_OK",
+			captures[0].Output,
+		)
+	}
+
+	if captures[0].Title != "" {
+		t.Fatalf("CapturePanes(OmitTitle) Title = %q, want empty", captures[0].Title)
+	}
+
+	// GuardPane rejects mutations after the pane is replaced/killed.
+	split, err := pane.Split(ctx, tmux.SplitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	splitInfo, err := split.Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := split.Kill(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	err = srv.Batch().
+		GuardPane(splitInfo).
+		SetGlobalSessionUserOption("@after_dead_pane", "should-not-set").
+		Run(ctx)
+	if !errors.Is(err, tmux.ErrPaneChanged) {
+		t.Fatalf("GuardPane on killed pane err = %v, want ErrPaneChanged", err)
+	}
+
+	checkOpt, err := srv.GlobalSessionOptions().User(ctx, "@after_dead_pane")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok := checkOpt.Local.Get(); ok {
+		t.Fatalf("guarded mutation ran after GuardPane failed")
+	}
+
+	// ManagedControl stays connected across session exit by reattaching to another live session.
+	sess2, err := srv.NewSession(ctx, tmux.NewSessionOptions{Name: "backup"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mc, err := srv.ManagedControl(tmux.ManagedControlOptions{PreferredSession: sess.ID()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mc.Close() }()
+
+	conn1, err := mc.Connection(ctx)
+	if err != nil {
+		t.Fatalf("ManagedControl.Connection: %v", err)
+	}
+
+	ci1, ok := conn1.ClientInfo()
+	if !ok || !ci1.Name.Valid() {
+		t.Fatalf("Connection.ClientInfo() = (%+v, %v), want valid client from handshake", ci1, ok)
+	}
+
+	if err := sess.Kill(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait until the first connection observes session exit, then verify ManagedControl reattaches.
+	_ = conn1.Wait(ctx)
+
+	read2, err := mc.Read(ctx, tmux.ReadRequest{
+		Sessions:             tmux.PresentValue(tmux.QueryOptions{}),
+		GlobalSessionOptions: []string{"@after_dead_pane"},
+	})
+	if err != nil {
+		t.Fatalf("ManagedControl.Read with options: %v", err)
+	}
+
+	if len(read2.Sessions) != 1 || read2.Sessions[0].ID != sess2.ID() {
+		t.Fatalf("ManagedControl.Read sessions = %+v, want [%s]", read2.Sessions, sess2.ID())
+	}
+
+	readCtrl, err := mc.Read(ctx, tmux.ReadRequest{
+		Sessions: tmux.PresentValue(tmux.QueryOptions{}),
+	})
+	if err != nil || len(readCtrl.Sessions) != 1 || readCtrl.Sessions[0].ID != sess2.ID() {
+		t.Fatalf("ManagedControl control Read after reattach = %+v, %v", readCtrl.Sessions, err)
+	}
+
+	conn2, err := mc.Connection(ctx)
+	if err != nil {
+		t.Fatalf("ManagedControl.Connection after reattach: %v", err)
+	}
+
+	if conn2 == conn1 {
+		t.Fatalf("ManagedControl did not replace exited control connection")
+	}
+
+	if conn2.Server().Transport() != tmux.TransportControl {
+		t.Fatalf("reattached transport = %v, want TransportControl", conn2.Server().Transport())
+	}
+
+	if ci2, ok := conn2.ClientInfo(); !ok || ci2.PID == ci1.PID {
+		t.Fatalf(
+			"reattached ClientInfo = (%+v, %v), want distinct live client PID != %d",
+			ci2,
+			ok,
+			ci1.PID,
+		)
+	}
+
+	// Verify WriteBuffer payload is readable via ReadBuffer.
+	bufData, err := srv.ReadBuffer(ctx, buf)
+	if err != nil || !bytes.Equal(bufData, []byte("buffer-payload")) {
+		t.Fatalf("ReadBuffer = %q, %v; want buffer-payload", bufData, err)
+	}
+}
+
+func TestIntegrationReviewRegressions(t *testing.T) {
+	t.Parallel()
+
+	t.Run(
+		"ManagedControl PreferredSession returns ErrNoServer when daemon absent",
+		func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+
+			srv, err := tmux.New(tmux.Config{SocketPath: dir + "/missing.sock"})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			mc, err := srv.ManagedControl(tmux.ManagedControlOptions{
+				PreferredSession: tmux.SessionID("$99"),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = mc.Close() }()
+
+			_, err = mc.Connection(t.Context())
+			if !errors.Is(err, tmux.ErrNoServer) {
+				t.Fatalf("Connection(missing daemon) err = %v, want ErrNoServer", err)
+			}
+		},
+	)
+
+	t.Run("GuardPane evaluates in observed session for linked windows", func(t *testing.T) {
+		t.Parallel()
+
+		srv, sess1, ctx := apiFixture(t)
+
+		sess2, err := srv.NewSession(ctx, tmux.NewSessionOptions{Name: "second"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		links1, err := sess1.Windows(ctx)
+		if err != nil || len(links1) == 0 {
+			t.Fatalf("sess1.Windows: %v", err)
+		}
+
+		link2, err := links1[0].Window().Link(ctx, sess2, tmux.LinkOptions{})
+		if err != nil {
+			t.Fatalf("Window.Link: %v", err)
+		}
+
+		panes1, err := sess1.Panes(ctx)
+		if err != nil || len(panes1) == 0 {
+			t.Fatalf("sess1.Panes: %v", err)
+		}
+
+		panes2, err := sess2.Panes(ctx)
+		if err != nil || len(panes2) == 0 {
+			t.Fatalf("sess2.Panes: %v", err)
+		}
+
+		// Both session observations of the linked pane must pass GuardPane.
+		if err := srv.Batch().
+			GuardPane(panes1[0]).
+			SetGlobalSessionUserOption("@linked_ok_1", "yes").
+			Run(ctx); err != nil {
+			t.Fatalf("GuardPane(sess1) err = %v", err)
+		}
+
+		var sess2Pane tmux.PaneInfo
+
+		found := false
+
+		for _, p := range panes2 {
+			if sid, ok := p.SessionID.Get(); ok && sid == sess2.ID() &&
+				p.WindowID == links1[0].Window().ID() {
+				sess2Pane = p
+				found = true
+
+				break
+			}
+		}
+
+		if !found {
+			t.Fatalf("did not observe linked pane in sess2 (%+v)", panes2)
+		}
+
+		if err := srv.Batch().
+			GuardPane(sess2Pane).
+			SetGlobalSessionUserOption("@linked_ok_2", "yes").
+			Run(ctx); err != nil {
+			t.Fatalf("GuardPane(sess2) err = %v", err)
+		}
+
+		// Unlinking the window from sess2 must invalidate the sess2 observation even though the pane lives in sess1.
+		if err := link2.Unlink(ctx); err != nil {
+			t.Fatalf("Unlink: %v", err)
+		}
+
+		err = srv.Batch().
+			GuardPane(sess2Pane).
+			SetGlobalSessionUserOption("@after_unlink", "no").
+			Run(ctx)
+		if !errors.Is(err, tmux.ErrPaneChanged) {
+			t.Fatalf("GuardPane after unlink err = %v, want ErrPaneChanged", err)
+		}
+	})
+
+	t.Run("unguarded Batch handles large quoted payload", func(t *testing.T) {
+		t.Parallel()
+
+		srv, _, ctx := apiFixture(t)
+		val := strings.Repeat(`"`, 5000)
+
+		if err := srv.Batch().
+			SetGlobalSessionUserOption("@quotes", val).
+			Run(ctx); err != nil {
+			t.Fatalf("large unguarded Batch.Run: %v", err)
+		}
+
+		opt, err := srv.GlobalSessionOptions().User(ctx, "@quotes")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if got, ok := opt.Local.Get(); !ok || got != val {
+			t.Fatalf("@quotes len = %d (%v), want %d", len(got), ok, len(val))
+		}
+	})
+
+	t.Run("Read splits many projected RecordQuery entries", func(t *testing.T) {
+		t.Parallel()
+
+		srv, _, ctx := apiFixture(t)
+
+		queries := make([]tmux.RecordQuery, 0, 50)
+		for range 50 {
+			queries = append(queries, tmux.RecordQuery{
+				Kind: tmux.ObjectKindPane,
+				Fields: []string{
+					"pane_id", "window_id", "session_id", "pane_title",
+					"pane_current_path", "pane_current_command", "pane_tty",
+					"pane_width", "pane_height", "pane_left", "pane_top",
+					"pane_active", "history_size", "pane_dead", "cursor_x",
+					"cursor_y", "pane_in_mode", "pane_mode",
+				},
+			})
+		}
+
+		res, err := srv.Read(ctx, tmux.ReadRequest{Records: queries})
+		if err != nil {
+			t.Fatalf("Server.Read many RecordQuery: %v", err)
+		}
+
+		if len(res.Records) != len(queries) {
+			t.Fatalf("Records len = %d, want %d", len(res.Records), len(queries))
+		}
+
+		for i, set := range res.Records {
+			if len(set.Rows) != 1 || set.Rows[0]["pane_id"] == "" {
+				t.Fatalf("Records[%d] = %+v, want 1 row with pane_id", i, set.Rows)
+			}
+		}
+	})
+
+	t.Run("CapturePanes returns context error when already canceled", func(t *testing.T) {
+		t.Parallel()
+
+		srv, sess, ctx := apiFixture(t)
+
+		panes, err := sess.Panes(ctx)
+		if err != nil || len(panes) == 0 {
+			t.Fatalf("Panes: %v", err)
+		}
+
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+
+		_, err = srv.CapturePanes(canceled, []tmux.Pane{panes[0].Handle()}, tmux.CaptureOptions{})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("CapturePanes(canceled) err = %v, want context.Canceled", err)
+		}
+	})
 }

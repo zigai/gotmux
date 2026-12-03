@@ -667,7 +667,7 @@ func TestSnapshotResolveSuccessAndProvenance(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	clientRecord, err := s.decodeClient(clientFixture(s), nil)
+	clientRecord, err := s.decodeClient(clientFixture(s))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -698,7 +698,7 @@ func TestSnapshotResolveMissing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	clientRecord, err := s.decodeClient(clientFixture(s), nil)
+	clientRecord, err := s.decodeClient(clientFixture(s))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -717,7 +717,7 @@ func TestSnapshotResolveMissing(t *testing.T) {
 func TestResolveClientEqualityRecyclingAndDaemonIsolation(t *testing.T) {
 	s1 := localServer(t)
 
-	c1, err := s1.decodeClient(clientFixture(s1), nil)
+	c1, err := s1.decodeClient(clientFixture(s1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -727,7 +727,7 @@ func TestResolveClientEqualityRecyclingAndDaemonIsolation(t *testing.T) {
 	mDiffPID := clientFixture(s1)
 	mDiffPID["client_pid"] = "9999"
 
-	cDiffPID, err := s1.decodeClient(mDiffPID, nil)
+	cDiffPID, err := s1.decodeClient(mDiffPID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -739,7 +739,7 @@ func TestResolveClientEqualityRecyclingAndDaemonIsolation(t *testing.T) {
 	mDiffCreated := clientFixture(s1)
 	mDiffCreated["client_created"] = "500"
 
-	cDiffCreated, err := s1.decodeClient(mDiffCreated, nil)
+	cDiffCreated, err := s1.decodeClient(mDiffCreated)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -751,7 +751,7 @@ func TestResolveClientEqualityRecyclingAndDaemonIsolation(t *testing.T) {
 	s2 := localServer(t)
 	mDiffDaemon := clientFixture(s2)
 
-	cDiffDaemon, err := s2.decodeClient(mDiffDaemon, nil)
+	cDiffDaemon, err := s2.decodeClient(mDiffDaemon)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -764,29 +764,31 @@ func TestResolveClientEqualityRecyclingAndDaemonIsolation(t *testing.T) {
 func TestOptionalNonnegativeDecoder(t *testing.T) {
 	d := &recordDecoder{
 		kind: "pane",
-		raw: map[string]string{
-			"empty":    "",
-			"valid":    "42",
-			"zero":     "0",
-			"negative": "-5",
-			"bad":      "notanumber",
+		record: rawRecord{
+			raw: map[string]string{
+				"empty":    "",
+				"valid":    "42",
+				"zero":     "0",
+				"negative": "-5",
+				"bad":      "notanumber",
+			},
 		},
 		err: nil,
 	}
 
-	if val := d.optionalNonnegative("empty"); val != 0 || d.err != nil {
+	if val := d.optionalNonnegativeAt(0, "empty"); val != 0 || d.err != nil {
 		t.Errorf("expected 0 with no error on empty string, got %d, err=%v", val, d.err)
 	}
 
-	if val := d.optionalNonnegative("valid"); val != 42 || d.err != nil {
+	if val := d.optionalNonnegativeAt(0, "valid"); val != 42 || d.err != nil {
 		t.Errorf("expected 42 with no error, got %d, err=%v", val, d.err)
 	}
 
-	if val := d.optionalNonnegative("zero"); val != 0 || d.err != nil {
+	if val := d.optionalNonnegativeAt(0, "zero"); val != 0 || d.err != nil {
 		t.Errorf("expected 0 with no error, got %d, err=%v", val, d.err)
 	}
 
-	_ = d.optionalNonnegative("negative")
+	_ = d.optionalNonnegativeAt(0, "negative")
 
 	if d.err == nil {
 		t.Error("expected error on negative number")
@@ -794,7 +796,7 @@ func TestOptionalNonnegativeDecoder(t *testing.T) {
 
 	d.err = nil
 
-	_ = d.optionalNonnegative("bad")
+	_ = d.optionalNonnegativeAt(0, "bad")
 
 	if d.err == nil {
 		t.Error("expected error on non-numeric string")
@@ -889,6 +891,235 @@ func TestQueryRecordsRejectsInvalidSelection(t *testing.T) {
 			_, err := s.QueryRecords(t.Context(), tc.query)
 			if !errors.Is(err, ErrInvalidArgument) {
 				t.Fatalf("expected invalid argument, got %v", err)
+			}
+		})
+	}
+}
+
+func buildPositionalRawRecord(fields []string, byName map[string]string) rawRecord {
+	values := make([]string, len(fields))
+	for i, name := range fields {
+		values[i] = byName[name]
+	}
+
+	return rawRecord{fields: fields, values: values}
+}
+
+func TestDecodeSchemaWireRows(t *testing.T) {
+	s := localServer(t)
+
+	idRec := buildPositionalRawRecord(schema.Identity, map[string]string{
+		"pid":                  "777",
+		"start_time":           "1700000123",
+		"socket_path":          s.endpoint.String(),
+		"version":              "3.7vendor",
+		schema.FeatureEvidence: "1",
+	})
+
+	info, err := s.serverInfoRecord(idRec)
+	if err != nil {
+		t.Fatalf("serverInfoRecord: %v", err)
+	}
+
+	if info.Identity.PID != 777 || info.Identity.Started.Unix() != 1700000123 ||
+		info.Version.Raw != "3.7vendor" {
+		t.Fatalf("ServerInfo = %+v", info)
+	}
+
+	t.Run("session", func(t *testing.T) {
+		rec := buildPositionalRawRecord(schema.Session, map[string]string{
+			"session_id":       "$11",
+			"session_name":     "alpha",
+			"session_path":     "/work/alpha",
+			"session_created":  "1700000201",
+			"session_activity": "1700000202",
+			"session_attached": "3",
+			"session_windows":  "4",
+			"session_group":    "grp-a",
+			"session_grouped":  "1",
+		})
+		rec.identity = &info
+
+		got, decErr := s.decodeSessionRecord(rec, &info.Identity)
+		if decErr != nil {
+			t.Fatal(decErr)
+		}
+
+		group, hasGroup := got.Group.Get()
+		if got.ID != "$11" || got.Name != "alpha" || got.Path != "/work/alpha" ||
+			got.Created.Unix() != 1700000201 || got.Activity.Unix() != 1700000202 ||
+			got.Attached != 3 || got.WindowCount != 4 || !hasGroup || group != "grp-a" {
+			t.Fatalf("SessionInfo = %+v", got)
+		}
+	})
+
+	t.Run("window", func(t *testing.T) {
+		rec := buildPositionalRawRecord(schema.Window, map[string]string{
+			"window_id":          "@12",
+			"window_name":        "editor",
+			"window_width":       "121",
+			"window_height":      "41",
+			"window_panes":       "5",
+			"window_layout":      "abcd,121x41,0,0,1",
+			"window_zoomed_flag": "1",
+			"session_id":         "$11",
+			"window_index":       "6",
+			"window_active":      "1",
+			"window_flags":       "*Z",
+		})
+		rec.identity = &info
+
+		win, link, decErr := s.decodeWindowRecord(rec, &info.Identity)
+		if decErr != nil {
+			t.Fatal(decErr)
+		}
+
+		if win.ID != "@12" || win.Name != "editor" || win.Width != 121 || win.Height != 41 ||
+			win.PaneCount != 5 || string(win.Layout) != "abcd,121x41,0,0,1" || !win.Zoomed {
+			t.Fatalf("WindowInfo = %+v", win)
+		}
+
+		if link.SessionID != "$11" || link.WindowID != "@12" || link.Index != 6 ||
+			!link.Active || link.Flags != "*Z" {
+			t.Fatalf("WindowLinkInfo = %+v", link)
+		}
+	})
+
+	t.Run("client", func(t *testing.T) {
+		rec := buildPositionalRawRecord(schema.Client, map[string]string{
+			"client_name":         "/dev/pts/9",
+			"client_tty":          "/dev/pts/9",
+			"client_pid":          "8888",
+			"client_created":      "1700000301",
+			"client_activity":     "1700000302",
+			"client_width":        "132",
+			"client_height":       "43",
+			"session_id":          "$11",
+			"client_control_mode": "1",
+			"client_readonly":     "1",
+			"client_flags":        "focused,utf8",
+		})
+		rec.identity = &info
+
+		got, decErr := s.decodeClientRecord(rec, &info.Identity)
+		if decErr != nil {
+			t.Fatal(decErr)
+		}
+
+		sid, hasSID := got.SessionID.Get()
+		if got.Name != "/dev/pts/9" || got.TTY != "/dev/pts/9" || got.PID != 8888 ||
+			got.Created.Unix() != 1700000301 || got.Activity.Unix() != 1700000302 ||
+			got.Width != 132 || got.Height != 43 || !hasSID || sid != "$11" ||
+			!got.Control || !got.ReadOnly || !reflect.DeepEqual(got.Flags, []string{"focused", "utf8"}) {
+			t.Fatalf("ClientInfo = %+v", got)
+		}
+	})
+
+	t.Run("pane", func(t *testing.T) {
+		rec := buildPositionalRawRecord(schema.Pane, map[string]string{
+			"pane_id":              "%13",
+			"window_id":            "@12",
+			"pane_index":           "2",
+			"pane_title":           "shell-title",
+			"pane_current_path":    "/work/pane",
+			"pane_current_command": "zsh",
+			"pane_pid":             "9999",
+			"pane_tty":             "/dev/pts/13",
+			"pane_width":           "91",
+			"pane_height":          "31",
+			"pane_left":            "7",
+			"pane_top":             "8",
+			"pane_active":          "1",
+			"history_size":         "250",
+			"alternate_on":         "1",
+			"pane_dead":            "1",
+			"pane_dead_status":     "17",
+			"cursor_x":             "14",
+			"cursor_y":             "15",
+			"pane_in_mode":         "1",
+			"pane_mode":            "copy-mode",
+			"selection_present":    "1",
+			"selection_start_x":    "1",
+			"selection_start_y":    "2",
+			"selection_end_x":      "3",
+			"selection_end_y":      "4",
+			"rectangle_toggle":     "1",
+			"scroll_position":      "25",
+			"session_id":           "$11",
+			"session_name":         "alpha",
+			"window_name":          "editor",
+			"window_index":         "6",
+		})
+		rec.identity = &info
+
+		got, decErr := s.decodePaneRecord(rec, &info.Identity)
+		if decErr != nil {
+			t.Fatal(decErr)
+		}
+
+		deadStatus, hasDeadStatus := got.DeadStatus.Get()
+		mode, hasMode := got.Mode.Get()
+		sel, hasSel := got.Selection.Get()
+		sid, _ := got.SessionID.Get()
+		sname, _ := got.SessionName.Get()
+		wname, _ := got.WindowName.Get()
+		widx, _ := got.WindowIndex.Get()
+
+		if got.ID != "%13" || got.WindowID != "@12" || got.Index != 2 ||
+			got.Title != "shell-title" || got.CurrentPath != "/work/pane" ||
+			got.CurrentCommand != "zsh" || got.PID != 9999 || got.TTY != "/dev/pts/13" ||
+			got.Width != 91 || got.Height != 31 || got.Left != 7 || got.Top != 8 ||
+			!got.Active || got.HistorySize != 250 || !got.Alternate || !got.Dead ||
+			!hasDeadStatus || deadStatus != 17 || got.CursorX != 14 || got.CursorY != 15 ||
+			!hasMode || mode != "copy-mode" || !hasSel || sel.StartX != 1 || sel.StartY != 2 ||
+			sel.EndX != 3 || sel.EndY != 4 || !sel.Rectangle || sel.ScrollPosition != 25 ||
+			sid != "$11" || sname != "alpha" || wname != "editor" || widx != 6 {
+			t.Fatalf("PaneInfo = %+v", got)
+		}
+	})
+}
+
+func TestResolveEndpointMatchesNew(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name string
+		cfg  Config
+	}{
+		{
+			name: "socket_path",
+			cfg:  Config{SocketPath: dir + "/sock", Env: []string{}},
+		},
+		{
+			name: "socket_name_with_tmpdir",
+			cfg:  Config{SocketName: "work", Env: []string{"TMUX_TMPDIR=" + dir}},
+		},
+		{
+			name: "tmux_env",
+			cfg:  Config{Env: []string{"TMUX=" + dir + "/fromenv,42,0"}},
+		},
+		{
+			name: "default_socket",
+			cfg:  Config{Env: []string{}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ep, err := ResolveEndpoint(tc.cfg)
+			if err != nil {
+				t.Fatalf("ResolveEndpoint: %v", err)
+			}
+
+			sCfg := tc.cfg
+			sCfg.Binary = "/bin/sh"
+
+			srv, err := New(sCfg)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+
+			if ep != srv.Endpoint() {
+				t.Fatalf("ResolveEndpoint = %+v, New().Endpoint() = %+v", ep, srv.Endpoint())
 			}
 		})
 	}

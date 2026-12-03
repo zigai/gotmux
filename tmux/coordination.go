@@ -223,17 +223,12 @@ func (s *Server) RunShell(
 	}
 	defer op.close()
 
-	info, err := s.verifiedInfo(opCtx, op)
-	if err != nil {
-		return failedResult(), opError("Server.RunShell", err)
-	}
-
 	p := plainPlan(command("run-shell", args...))
 	if opts.Background {
 		p.mode = replyEmpty
 	}
 
-	r, err := s.execute(opCtx, op, p, newGuard(info.Identity), nil)
+	r, err := s.execute(opCtx, op, p, s.serverGuard(), nil)
 
 	return r, opError("Server.RunShell", err)
 }
@@ -264,11 +259,6 @@ func (s *Server) IfShell(
 	}
 	defer op.close()
 
-	info, err := s.verifiedInfo(opCtx, op)
-	if err != nil {
-		return opError("Server.IfShell", err)
-	}
-
 	node := wireNode{name: "if-shell", args: []wireArg{
 		{text: wire.LiteralFormat(shellCommand), nested: nil},
 		{text: "", nested: ifTrue.nodes()},
@@ -281,7 +271,7 @@ func (s *Server) IfShell(
 		opCtx,
 		op,
 		plan{nodes: []wireNode{node}, mode: replyRaw, allowStart: false},
-		newGuard(info.Identity),
+		s.serverGuard(),
 		nil,
 	)
 
@@ -322,17 +312,12 @@ func (s *Server) source(
 		return failedResult(), opError(opName, ErrInputLimit)
 	}
 
-	info, err := s.verifiedInfo(opCtx, op)
-	if err != nil {
-		return failedResult(), opError(opName, err)
-	}
-
 	args := append(opts.flags(), "--", target)
 	r, err := s.execute(
 		opCtx,
 		op,
 		plainPlan(command("source-file", args...)),
-		newGuard(info.Identity),
+		s.serverGuard(),
 		input,
 	)
 
@@ -391,11 +376,6 @@ func (s *Server) IfFormat(
 	}
 	defer op.close()
 
-	info, err := s.verifiedInfo(opCtx, op)
-	if err != nil {
-		return failedResult(), opError("Server.IfFormat", err)
-	}
-
 	node := conditionNode(string(condition), yes.nodes(), no.nodes(), "")
 	if len(no.commands) == 0 {
 		node.args = node.args[:len(node.args)-1]
@@ -405,7 +385,7 @@ func (s *Server) IfFormat(
 		opCtx,
 		op,
 		plan{nodes: []wireNode{node}, mode: replyRaw, allowStart: false},
-		newGuard(info.Identity),
+		s.serverGuard(),
 		nil,
 	)
 

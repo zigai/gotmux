@@ -58,7 +58,12 @@ func (s *Server) QueryRecords(ctx context.Context, query RecordQuery) (RecordSet
 		return RecordSet{}, opError(label, err)
 	}
 
-	return RecordSet{Identity: info.Identity, Version: info.Version, Rows: rows[0]}, nil
+	outRows := make([]map[string]string, len(rows[0]))
+	for i, rec := range rows[0] {
+		outRows[i] = rec.toMap()
+	}
+
+	return RecordSet{Identity: info.Identity, Version: info.Version, Rows: outRows}, nil
 }
 
 func queryFields(base []string, extra []string) ([]string, error) {
@@ -155,7 +160,7 @@ func (s *Server) probe(ctx context.Context, op *operation) (ServerInfo, error) {
 		return wrapErr(err)
 	}
 
-	rows, err := parseRaw(r.Stdout, fields, "server")
+	rows, err := parseRawRows(r.Stdout, fields, "server")
 	if err != nil {
 		return wrapErr(afterError("Server.Probe", err))
 	}
@@ -166,7 +171,7 @@ func (s *Server) probe(ctx context.Context, op *operation) (ServerInfo, error) {
 		)
 	}
 
-	info, err := s.serverInfo(rows[0])
+	info, err := s.serverInfoRecord(rows[0])
 	if err != nil {
 		return wrapErr(err)
 	}
@@ -207,8 +212,8 @@ func (s *Server) parseOrRetry(
 	r Result,
 	fields []string,
 	kind string,
-) ([]map[string]string, error) {
-	rows, err := parseRaw(r.Stdout, fields, kind)
+) ([]rawRecord, error) {
+	rows, err := parseRawRows(r.Stdout, fields, kind)
 	if err == nil || !errors.Is(err, wire.ErrRecord) {
 		return rows, err
 	}
@@ -220,7 +225,7 @@ func (s *Server) parseOrRetry(
 		return nil, err
 	}
 
-	retriedRows, parseErr := parseRaw(retried.Stdout, fields, kind)
+	retriedRows, parseErr := parseRawRows(retried.Stdout, fields, kind)
 	if parseErr != nil {
 		return nil, err
 	}
@@ -237,7 +242,7 @@ func (s *Server) listRaw(
 	opts QueryOptions,
 	target string,
 	scope ...string,
-) ([]map[string]string, error) {
+) ([]rawRecord, error) {
 	req, err := listRequest(kind, opts, target, scope...)
 	if err != nil {
 		return nil, err
@@ -310,12 +315,12 @@ func (s *Server) sessions(
 
 func (s *Server) decodeSessions(
 	label string,
-	rows []map[string]string,
+	rows []rawRecord,
 	id ServerIdentity,
 ) ([]SessionInfo, error) {
 	out := make([]SessionInfo, 0, len(rows))
-	for _, m := range rows {
-		v, err := s.decodeSession(m, &id)
+	for _, rec := range rows {
+		v, err := s.decodeSessionRecord(rec, &id)
 		if err != nil {
 			return nil, afterError(label, err)
 		}
@@ -393,15 +398,15 @@ func (s *Server) windowsWith(
 
 func (s *Server) decodeWindows(
 	label string,
-	rows []map[string]string,
+	rows []rawRecord,
 	id ServerIdentity,
 ) ([]WindowInfo, []WindowLinkInfo, error) {
 	out := make([]WindowInfo, 0, len(rows))
 	links := make([]WindowLinkInfo, 0, len(rows))
 	seen := map[WindowID]bool{}
 
-	for _, m := range rows {
-		v, l, err := s.decodeWindow(m, &id)
+	for _, rec := range rows {
+		v, l, err := s.decodeWindowRecord(rec, &id)
 		if err != nil {
 			return nil, nil, afterError(label, err)
 		}
@@ -478,14 +483,14 @@ func (s *Server) panes(
 
 func (s *Server) decodePanes(
 	label string,
-	rows []map[string]string,
+	rows []rawRecord,
 	id ServerIdentity,
 ) ([]PaneInfo, error) {
 	out := make([]PaneInfo, 0, len(rows))
 
 	seen := make(map[PaneID]bool, len(rows))
-	for _, m := range rows {
-		v, err := s.decodePane(m, &id)
+	for _, rec := range rows {
+		v, err := s.decodePaneRecord(rec, &id)
 		if err != nil {
 			return nil, afterError(label, err)
 		}
@@ -536,12 +541,12 @@ func (s *Server) ClientsWith(ctx context.Context, opts QueryOptions) ([]ClientIn
 
 func (s *Server) decodeClients(
 	label string,
-	rows []map[string]string,
+	rows []rawRecord,
 	id ServerIdentity,
 ) ([]ClientInfo, error) {
 	out := make([]ClientInfo, 0, len(rows))
-	for _, m := range rows {
-		v, err := s.decodeClient(m, &id)
+	for _, rec := range rows {
+		v, err := s.decodeClientRecord(rec, &id)
 		if err != nil {
 			return nil, afterError(label, err)
 		}
@@ -559,27 +564,27 @@ func (s *Server) lookup(
 	label string,
 	kind ObjectKind,
 	id string,
-) (map[string]string, error) {
+) (rawRecord, error) {
 	if kind == ObjectKindSession && !SessionID(id).Valid() ||
 		kind == ObjectKindWindow && !WindowID(id).Valid() ||
 		kind == ObjectKindPane && !PaneID(id).Valid() {
-		return nil, invalid("object ID")
+		return rawRecord{}, invalid("object ID")
 	}
 
 	opCtx, op, err := s.begin(ctx)
 	if err != nil {
-		return nil, err
+		return rawRecord{}, err
 	}
 	defer op.close()
 
 	req, err := inspectRequest(kind, id, QueryOptions{})
 	if err != nil {
-		return nil, err
+		return rawRecord{}, err
 	}
 
 	_, rows, err := s.readRecords(opCtx, label, op, []readRequest{req})
 	if err != nil {
-		return nil, err
+		return rawRecord{}, err
 	}
 
 	return inspectedRow(label, kind, rows[0])
@@ -593,22 +598,22 @@ func (s *Server) inspect(
 	target string,
 	g *guard,
 	opts QueryOptions,
-) (map[string]string, error) {
+) (rawRecord, error) {
 	req, err := inspectRequest(kind, target, opts)
 	if err != nil {
-		return nil, err
+		return rawRecord{}, err
 	}
 
 	p := plan{nodes: []wireNode{req.node}, mode: replyRecords, allowStart: false}
 
 	r, err := s.execute(ctx, op, p, g, nil)
 	if err != nil {
-		return nil, err
+		return rawRecord{}, err
 	}
 
 	rows, err := s.parseOrRetry(ctx, op, p, g, r, req.fields, string(kind))
 	if err != nil {
-		return nil, afterError(label, err)
+		return rawRecord{}, afterError(label, err)
 	}
 
 	return inspectedRow(label, kind, rows)
@@ -617,20 +622,25 @@ func (s *Server) inspect(
 func inspectedRow(
 	label string,
 	kind ObjectKind,
-	rows []map[string]string,
-) (map[string]string, error) {
+	rows []rawRecord,
+) (rawRecord, error) {
 	if kind == ObjectKindClient && len(rows) == 0 {
-		return nil, opError(label, ErrNotFound)
+		return rawRecord{}, opError(label, ErrNotFound)
 	}
 
 	if len(rows) != 1 {
-		return nil, afterError(label, decodeError(string(kind), "record count", wire.ErrRecord))
+		return rawRecord{}, afterError(
+			label,
+			decodeError(string(kind), "record count", wire.ErrRecord),
+		)
 	}
 
 	// display-message succeeds with empty object fields when its target vanished.
-	if (kind == ObjectKindSession || kind == ObjectKindWindow || kind == ObjectKindPane) &&
-		rows[0][string(kind)+"_id"] == "" {
-		return nil, opError(label, ErrNotFound)
+	if kind == ObjectKindSession || kind == ObjectKindWindow || kind == ObjectKindPane {
+		idVal, _ := rows[0].lookup(string(kind) + "_id")
+		if idVal == "" {
+			return rawRecord{}, opError(label, ErrNotFound)
+		}
 	}
 
 	return rows[0], nil
@@ -640,12 +650,12 @@ func inspectedRow(
 // on the daemon, and returns a [Session] handle retaining daemon origin provenance.
 // Returns [ErrNotFound] if no session with that ID exists.
 func (s *Server) Session(ctx context.Context, id SessionID) (Session, error) {
-	m, err := s.lookup(ctx, "Server.Session", ObjectKindSession, string(id))
+	rec, err := s.lookup(ctx, "Server.Session", ObjectKindSession, string(id))
 	if err != nil {
 		return Session{}, opError("Server.Session", err)
 	}
 
-	v, err := s.decodeSession(m, nil)
+	v, err := s.decodeSessionRecord(rec, nil)
 	if err != nil {
 		return Session{}, afterError("Server.Session", err)
 	}
@@ -659,12 +669,12 @@ func (s *Server) Session(ctx context.Context, id SessionID) (Session, error) {
 
 // Window looks up a window by ID and returns a verified [Window] handle with daemon provenance.
 func (s *Server) Window(ctx context.Context, id WindowID) (Window, error) {
-	m, err := s.lookup(ctx, "Server.Window", ObjectKindWindow, string(id))
+	rec, err := s.lookup(ctx, "Server.Window", ObjectKindWindow, string(id))
 	if err != nil {
 		return Window{}, opError("Server.Window", err)
 	}
 
-	v, _, err := s.decodeWindow(m, nil)
+	v, _, err := s.decodeWindowRecord(rec, nil)
 	if err != nil {
 		return Window{}, afterError("Server.Window", err)
 	}
@@ -678,12 +688,12 @@ func (s *Server) Window(ctx context.Context, id WindowID) (Window, error) {
 
 // Pane looks up a pane by ID and returns a verified [Pane] handle with daemon provenance.
 func (s *Server) Pane(ctx context.Context, id PaneID) (Pane, error) {
-	m, err := s.lookup(ctx, "Server.Pane", ObjectKindPane, string(id))
+	rec, err := s.lookup(ctx, "Server.Pane", ObjectKindPane, string(id))
 	if err != nil {
 		return Pane{}, opError("Server.Pane", err)
 	}
 
-	v, err := s.decodePane(m, nil)
+	v, err := s.decodePaneRecord(rec, nil)
 	if err != nil {
 		return Pane{}, afterError("Server.Pane", err)
 	}
@@ -757,7 +767,10 @@ func (s *Server) FindSession(ctx context.Context, exactName string) (Session, er
 		return Session{}, opError("Server.FindSession", invalid("name"))
 	}
 
-	sessions, err := s.Sessions(ctx)
+	sessions, err := s.SessionsWith(
+		ctx,
+		QueryOptions{Filter: Format(eqFormat("session_name", exactName))},
+	)
 	if err != nil {
 		return Session{}, opError("Server.FindSession", err)
 	}
@@ -789,7 +802,10 @@ func (s *Server) Client(ctx context.Context, name ClientName) (Client, error) {
 		return Client{}, opError("Server.Client", invalid("client name"))
 	}
 
-	clients, err := s.Clients(ctx)
+	clients, err := s.ClientsWith(
+		ctx,
+		QueryOptions{Filter: Format(clientFilter(string(name)))},
+	)
 	if err != nil {
 		return Client{}, opError("Server.Client", err)
 	}
@@ -807,14 +823,14 @@ func (h handle) inspectWith(
 	ctx context.Context,
 	label string,
 	opts QueryOptions,
-) (map[string]string, error) {
+) (rawRecord, error) {
 	if err := h.check(); err != nil {
-		return nil, err
+		return rawRecord{}, err
 	}
 
 	opCtx, op, err := h.server.begin(ctx)
 	if err != nil {
-		return nil, err
+		return rawRecord{}, err
 	}
 	defer op.close()
 
@@ -829,12 +845,12 @@ func (s Session) Info(ctx context.Context) (SessionInfo, error) {
 
 // InfoWith queries the answering daemon for the metadata of this session with custom query options.
 func (s Session) InfoWith(ctx context.Context, opts QueryOptions) (SessionInfo, error) {
-	m, err := s.h.inspectWith(ctx, "Session.Info", opts)
+	rec, err := s.h.inspectWith(ctx, "Session.Info", opts)
 	if err != nil {
 		return SessionInfo{}, opError("Session.Info", err)
 	}
 
-	v, err := s.h.server.decodeSession(m, s.h.expectedOrigin())
+	v, err := s.h.server.decodeSessionRecord(rec, s.h.expectedOrigin())
 	if err != nil {
 		return SessionInfo{}, afterError("Session.Info", err)
 	}
@@ -853,12 +869,12 @@ func (w Window) Info(ctx context.Context) (WindowInfo, error) {
 
 // InfoWith queries the answering daemon for the metadata of this window with custom query options.
 func (w Window) InfoWith(ctx context.Context, opts QueryOptions) (WindowInfo, error) {
-	m, err := w.h.inspectWith(ctx, "Window.Info", opts)
+	rec, err := w.h.inspectWith(ctx, "Window.Info", opts)
 	if err != nil {
 		return WindowInfo{}, opError("Window.Info", err)
 	}
 
-	v, _, err := w.h.server.decodeWindow(m, w.h.expectedOrigin())
+	v, _, err := w.h.server.decodeWindowRecord(rec, w.h.expectedOrigin())
 	if err != nil {
 		return WindowInfo{}, afterError("Window.Info", err)
 	}
@@ -877,12 +893,12 @@ func (p Pane) Info(ctx context.Context) (PaneInfo, error) {
 
 // InfoWith queries the answering daemon for the metadata of this pane with custom query options.
 func (p Pane) InfoWith(ctx context.Context, opts QueryOptions) (PaneInfo, error) {
-	m, err := p.h.inspectWith(ctx, "Pane.Info", opts)
+	rec, err := p.h.inspectWith(ctx, "Pane.Info", opts)
 	if err != nil {
 		return PaneInfo{}, opError("Pane.Info", err)
 	}
 
-	v, err := p.h.server.decodePane(m, p.h.expectedOrigin())
+	v, err := p.h.server.decodePaneRecord(rec, p.h.expectedOrigin())
 	if err != nil {
 		return PaneInfo{}, afterError("Pane.Info", err)
 	}
@@ -901,12 +917,12 @@ func (c Client) Info(ctx context.Context) (ClientInfo, error) {
 
 // InfoWith queries the answering daemon for the metadata of this client with custom query options.
 func (c Client) InfoWith(ctx context.Context, opts QueryOptions) (ClientInfo, error) {
-	m, err := c.h.inspectWith(ctx, "Client.Info", opts)
+	rec, err := c.h.inspectWith(ctx, "Client.Info", opts)
 	if err != nil {
 		return ClientInfo{}, opError("Client.Info", err)
 	}
 
-	v, err := c.h.server.decodeClient(m, c.h.expectedOrigin())
+	v, err := c.h.server.decodeClientRecord(rec, c.h.expectedOrigin())
 	if err != nil {
 		return ClientInfo{}, afterError("Client.Info", err)
 	}
@@ -936,7 +952,7 @@ func (l WindowLink) InfoWith(ctx context.Context, opts QueryOptions) (WindowLink
 	}
 	defer op.close()
 
-	m, err := l.h.server.inspect(
+	rec, err := l.h.server.inspect(
 		opCtx,
 		"WindowLink.Info",
 		op,
@@ -949,7 +965,7 @@ func (l WindowLink) InfoWith(ctx context.Context, opts QueryOptions) (WindowLink
 		return WindowLinkInfo{}, opError("WindowLink.Info", err)
 	}
 
-	_, v, err := l.h.server.decodeWindow(m, &l.h.origin)
+	_, v, err := l.h.server.decodeWindowRecord(rec, &l.h.origin)
 	if err != nil {
 		return WindowLinkInfo{}, afterError("WindowLink.Info", err)
 	}
@@ -1090,7 +1106,7 @@ func (w Window) PanesWith(ctx context.Context, opts QueryOptions) ([]PaneInfo, e
 // ActivePane returns a handle to the currently focused pane inside this window.
 // Returns [ErrNotFound] if the window contains no active pane.
 func (w Window) ActivePane(ctx context.Context) (Pane, error) {
-	panes, err := w.Panes(ctx)
+	panes, err := w.PanesWith(ctx, QueryOptions{Filter: Format("#{pane_active}")})
 	if err != nil {
 		return Pane{}, opError("Window.ActivePane", err)
 	}

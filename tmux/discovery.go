@@ -33,6 +33,12 @@ type socketVerdicts struct {
 	verdicts map[string]socketVerdict
 }
 
+type probeJob struct {
+	slot      int
+	candidate socketCandidate
+	server    *Server
+}
+
 // DiscoverSockets searches standard tmux socket directories and returns absolute paths
 // to all active tmux UNIX domain sockets owned by the current user.
 func DiscoverSockets() ([]string, error) {
@@ -61,10 +67,38 @@ func DiscoverServers(baseCfg Config) ([]*Server, error) {
 		return nil, err
 	}
 
-	servers := []*Server{}
+	results := make([]*Server, len(candidates))
 	verdicts := make(map[string]socketVerdict, len(candidates))
 
-	for _, candidate := range candidates {
+	pending, err := classifySocketCandidates(baseCfg, candidates, results, verdicts)
+	if err != nil {
+		return nil, err
+	}
+
+	probePendingSockets(pending, results, verdicts)
+
+	servers := make([]*Server, 0, len(candidates))
+
+	for _, s := range results {
+		if s != nil {
+			servers = append(servers, s)
+		}
+	}
+
+	discoveryCache.replace(verdicts)
+
+	return servers, nil
+}
+
+func classifySocketCandidates(
+	baseCfg Config,
+	candidates []socketCandidate,
+	results []*Server,
+	verdicts map[string]socketVerdict,
+) ([]probeJob, error) {
+	var pending []probeJob
+
+	for i, candidate := range candidates {
 		cached, known := discoveryCache.lookup(candidate)
 		if known && cached.refused {
 			verdicts[candidate.path] = cached
@@ -95,25 +129,78 @@ func DiscoverServers(baseCfg Config) ([]*Server, error) {
 
 		if known && cached.verifiedBinary == server.runner.binary {
 			verdicts[candidate.path] = cached
-
-			servers = append(servers, server)
+			results[i] = server
 
 			continue
 		}
 
-		if _, err := server.Probe(context.Background()); err == nil {
-			verdicts[candidate.path] = socketVerdict{
-				file:           candidate.info,
-				refused:        false,
-				verifiedBinary: server.runner.binary,
-			}
-			servers = append(servers, server)
-		}
+		pending = append(pending, probeJob{slot: i, candidate: candidate, server: server})
 	}
 
-	discoveryCache.replace(verdicts)
+	return pending, nil
+}
 
-	return servers, nil
+func probePendingSockets(
+	pending []probeJob,
+	results []*Server,
+	verdicts map[string]socketVerdict,
+) {
+	if len(pending) == 0 {
+		return
+	}
+
+	if len(pending) == 1 {
+		probeSingleSocket(pending[0], results, verdicts, nil)
+
+		return
+	}
+
+	var (
+		wg sync.WaitGroup
+		mu sync.Mutex
+	)
+
+	sem := make(chan struct{}, min(len(pending), defaultConcurrent))
+
+	for _, job := range pending {
+		sem <- struct{}{}
+
+		wg.Add(1)
+
+		go func(j probeJob) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			probeSingleSocket(j, results, verdicts, &mu)
+		}(job)
+	}
+
+	wg.Wait()
+}
+
+func probeSingleSocket(
+	job probeJob,
+	results []*Server,
+	verdicts map[string]socketVerdict,
+	mu *sync.Mutex,
+) {
+	if _, err := job.server.Probe(context.Background()); err != nil {
+		return
+	}
+
+	verdict := socketVerdict{
+		file:           job.candidate.info,
+		refused:        false,
+		verifiedBinary: job.server.runner.binary,
+	}
+
+	if mu != nil {
+		mu.Lock()
+		defer mu.Unlock()
+	}
+
+	verdicts[job.candidate.path] = verdict
+	results[job.slot] = job.server
 }
 
 func (c *socketVerdicts) lookup(candidate socketCandidate) (socketVerdict, bool) {

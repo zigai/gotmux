@@ -1025,11 +1025,6 @@ func (s *Server) Messages(ctx context.Context, opts MessagesOptions) ([]string, 
 	}
 	defer op.close()
 
-	info, err := s.verifiedInfo(opCtx, op)
-	if err != nil {
-		return nil, opError("Server.Messages", err)
-	}
-
 	var args []string
 	if opts.Jobs {
 		args = append(args, "-J")
@@ -1043,7 +1038,7 @@ func (s *Server) Messages(ctx context.Context, opts MessagesOptions) ([]string, 
 		opCtx,
 		op,
 		plainPlan(command("show-messages", args...)),
-		newGuard(info.Identity),
+		s.serverGuard(),
 		nil,
 	)
 	if err != nil {
@@ -1289,11 +1284,6 @@ func (s *Server) PromptHistory(ctx context.Context, promptType string) ([]string
 	}
 	defer op.close()
 
-	info, err := s.verifiedInfo(opCtx, op)
-	if err != nil {
-		return nil, opError("Server.PromptHistory", err)
-	}
-
 	var args []string
 	if promptType != "" {
 		args = append(args, "-T", promptType)
@@ -1303,7 +1293,7 @@ func (s *Server) PromptHistory(ctx context.Context, promptType string) ([]string
 		opCtx,
 		op,
 		plainPlan(command("show-prompt-history", args...)),
-		newGuard(info.Identity),
+		s.serverGuard(),
 		nil,
 	)
 	if err != nil {

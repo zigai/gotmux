@@ -18,6 +18,7 @@ import (
 
 	"golang.org/x/sync/semaphore"
 
+	"github.com/zigai/gotmux/internal/schema"
 	"github.com/zigai/gotmux/internal/wire"
 )
 
@@ -128,8 +129,10 @@ type Connection struct {
 	//exhaustruct:optional
 	terminal error
 	//exhaustruct:optional
-	normal  bool
-	streams map[*EventStream]struct{}
+	normal bool
+	//exhaustruct:optional
+	sessionExited bool
+	streams       map[*EventStream]struct{}
 	//exhaustruct:optional
 	draining []*EventStream
 	//exhaustruct:optional
@@ -158,7 +161,13 @@ type Connection struct {
 	//exhaustruct:optional
 	cachedClient Client
 	//exhaustruct:optional
-	hasClient       bool
+	cachedClientInfo ClientInfo
+	//exhaustruct:optional
+	hasClient bool
+	//exhaustruct:optional
+	donePrefix string
+	//exhaustruct:optional
+	reqSeq          atomic.Uint64
 	outputCapacity  *semaphore.Weighted
 	noOutput        bool
 	selectiveOutput bool
@@ -175,39 +184,7 @@ func (s *Server) OpenControl(
 	id SessionID,
 	opts ControlOptions,
 ) (*Connection, error) {
-	if err := s.validateOpenControl(ctx, id); err != nil {
-		return nil, opError("Server.OpenControl", err)
-	}
-
-	opts, err := normalizeControlOptions(opts)
-	if err != nil {
-		return nil, opError("Server.OpenControl", err)
-	}
-
-	nonce, err := token("TGO-READY:")
-	if err != nil {
-		return nil, opError("Server.OpenControl", err)
-	}
-
-	args, err := s.controlAttachArgs(id, opts, nonce)
-	if err != nil {
-		return nil, opError("Server.OpenControl", err)
-	}
-
-	connCtx, cancel := context.WithCancelCause(ctx)
-	c := newConnection(s, opts, cancel)
-
-	if err = s.setupControlProcess(connCtx, c, args, cancel); err != nil {
-		return nil, opError("Server.OpenControl", err)
-	}
-
-	c.startWorkers(connCtx, nonce)
-
-	if err = c.awaitReady(ctx); err != nil {
-		return nil, opError("Server.OpenControl", err)
-	}
-
-	return c, nil
+	return s.openControl(ctx, ctx, id, opts)
 }
 
 func validNotificationName(name string) bool {
@@ -317,6 +294,26 @@ func (s *Server) OpenControlNewSession(
 	return c, session, nil
 }
 
+// ClientInfo returns an owned snapshot of the control client captured during the attach
+// handshake, if available, without performing any tmux round trip.
+func (c *Connection) ClientInfo() (ClientInfo, bool) {
+	if c == nil {
+		return ClientInfo{}, false
+	}
+
+	c.clientMu.Lock()
+	defer c.clientMu.Unlock()
+
+	if !c.hasClient {
+		return ClientInfo{}, false
+	}
+
+	info := c.cachedClientInfo
+	info.Flags = slices.Clone(info.Flags)
+
+	return info, true
+}
+
 // Client discovers and returns the exact [Client] handle for this control mode connection,
 // matching the control process PID against the daemon's client list.
 // Returns [ErrClosed] if terminating or [ErrNotFound] if detached.
@@ -359,6 +356,7 @@ func (c *Connection) Client(ctx context.Context) (Client, error) {
 
 	c.clientMu.Lock()
 	c.cachedClient = client
+	c.cachedClientInfo = clients[0]
 	c.hasClient = true
 	c.clientMu.Unlock()
 
@@ -430,6 +428,10 @@ func (c *Connection) Close() error {
 
 		return c.terminal
 	case <-timer.C:
+		if c.stderr != nil && c.stderr != c.stdout && c.stderr != c.stdin {
+			_ = c.stderr.Close()
+		}
+
 		return ErrShutdownIncomplete
 	}
 }
@@ -464,6 +466,20 @@ func (c *Connection) Stderr() []byte {
 }
 
 func (c *Connection) resolveCreatedSession(ctx context.Context) (Session, error) {
+	c.clientMu.Lock()
+	if c.hasClient {
+		sid, ok := c.cachedClientInfo.SessionID.Get()
+		c.clientMu.Unlock()
+
+		if ok && sid.Valid() {
+			return Session{
+				h: c.lookupServer().newHandle(string(sid), ObjectKindSession, c.identity),
+			}, nil
+		}
+	} else {
+		c.clientMu.Unlock()
+	}
+
 	pid := c.cmd.Process.Pid
 
 	clients, err := c.lookupServer().ClientsWith(ctx, QueryOptions{
@@ -481,6 +497,7 @@ func (c *Connection) resolveCreatedSession(ctx context.Context) (Session, error)
 
 	c.clientMu.Lock()
 	c.cachedClient = clients[0].Handle()
+	c.cachedClientInfo = clients[0]
 	c.hasClient = true
 	c.clientMu.Unlock()
 
@@ -548,10 +565,6 @@ func (c *Connection) stop(err error, normal bool) {
 
 		if c.stdout != nil && c.stdout != c.stdin {
 			_ = c.stdout.Close()
-		}
-
-		if c.stderr != nil && c.stderr != c.stdout && c.stderr != c.stdin {
-			_ = c.stderr.Close()
 		}
 
 		for _, s := range streams {
@@ -634,6 +647,10 @@ func newConnection(s *Server, opts ControlOptions, cancel context.CancelCauseFun
 		}
 	}
 
+	var doneRand [16]byte
+
+	_, _ = rand.Read(doneRand[:])
+
 	c := &Connection{
 		server:   nil,
 		original: s,
@@ -678,6 +695,7 @@ func newConnection(s *Server, opts ControlOptions, cancel context.CancelCauseFun
 		stdout:          nil,
 		stderr:          nil,
 		diagnostics:     nil,
+		donePrefix:      "TGO-DONE:" + hex.EncodeToString(doneRand[:]) + ":",
 		outputCapacity:  semaphore.NewWeighted(1),
 		noOutput:        noOutput,
 		selectiveOutput: noOutput,
@@ -706,9 +724,7 @@ func (s *Server) controlRootArgs(opts ControlOptions) []string {
 		cfg.TerminalFeatures = opts.TerminalFeatures
 	}
 
-	sOverride := *s
-	sOverride.config = cfg
-	rootArgs := sOverride.baseArgs(false)
+	rootArgs := buildBaseArgs(cfg, s.endpoint, false)
 
 	controlFlag := "-C"
 	if opts.NoEcho {
@@ -735,6 +751,14 @@ func (s *Server) controlFlags(opts ControlOptions) (string, error) {
 	return formatClientFlags(flags), nil
 }
 
+func controlStartupIdentityNode() wireNode {
+	return leaf(command(
+		"display-message",
+		"-p",
+		wire.RecordFormat(schema.WithIdentity(schema.Client)),
+	))
+}
+
 func (s *Server) controlAttachArgs(
 	id SessionID,
 	opts ControlOptions,
@@ -746,7 +770,7 @@ func (s *Server) controlAttachArgs(
 	}
 
 	p := emptyPlan(command("attach-session", "-t", string(id), "-f", flags))
-	p.nodes = append(p.nodes, identityNode(), markerNode(nonce))
+	p.nodes = append(p.nodes, controlStartupIdentityNode(), markerNode(nonce))
 
 	args, err := p.argv()
 	if err != nil {
@@ -818,7 +842,7 @@ func (s *Server) controlNewSessionArgs(
 	}
 
 	p := emptyPlan(command(cmdArgs[0], cmdArgs[1:]...))
-	p.nodes = append(p.nodes, identityNode(), markerNode(nonce))
+	p.nodes = append(p.nodes, controlStartupIdentityNode(), markerNode(nonce))
 
 	args, err := p.argv()
 	if err != nil {
@@ -834,7 +858,7 @@ func (s *Server) setupControlProcess(
 	args []string,
 	cancel context.CancelCauseFunc,
 ) error {
-	c.cmd = s.runner.command(connCtx, args)
+	c.cmd = s.runner.internalCommand(connCtx, args)
 
 	if c.opts.NoEcho {
 		master, slave, err := openPTY()
@@ -970,9 +994,60 @@ func (s *Server) validateOpenControl(ctx context.Context, id SessionID) error {
 	return nil
 }
 
+func (s *Server) openControl(
+	lifeCtx context.Context,
+	startCtx context.Context,
+	id SessionID,
+	opts ControlOptions,
+) (*Connection, error) {
+	if err := s.validateOpenControl(startCtx, id); err != nil {
+		return nil, opError("Server.OpenControl", err)
+	}
+
+	if err := lifeCtx.Err(); err != nil {
+		return nil, opError("Server.OpenControl", err)
+	}
+
+	opts, err := normalizeControlOptions(opts)
+	if err != nil {
+		return nil, opError("Server.OpenControl", err)
+	}
+
+	nonce, err := token("TGO-READY:")
+	if err != nil {
+		return nil, opError("Server.OpenControl", err)
+	}
+
+	args, err := s.controlAttachArgs(id, opts, nonce)
+	if err != nil {
+		return nil, opError("Server.OpenControl", err)
+	}
+
+	connCtx, cancel := context.WithCancelCause(lifeCtx)
+	c := newConnection(s, opts, cancel)
+
+	if err = s.setupControlProcess(connCtx, c, args, cancel); err != nil {
+		return nil, opError("Server.OpenControl", err)
+	}
+
+	c.startWorkers(connCtx, nonce)
+
+	if err = c.awaitReady(startCtx); err != nil {
+		return nil, opError("Server.OpenControl", err)
+	}
+
+	return c, nil
+}
+
 func (c *Connection) startWorkers(connCtx context.Context, nonce string) {
 	c.work.Go(c.reader)
 	c.work.Go(func() {
+		defer func() {
+			if c.stderr != nil {
+				_ = c.stderr.Close()
+			}
+		}()
+
 		_, copyErr := io.Copy(c.diagnostics, c.stderr)
 		if copyErr != nil && !errors.Is(copyErr, os.ErrClosed) && c.closedError() == nil {
 			c.stop(copyErr, false)
@@ -1016,6 +1091,12 @@ func (c *Connection) awaitReady(ctx context.Context) error {
 			c.stop(err, false)
 			closeErr := c.Close()
 
+			if c.diagnostics != nil {
+				if klass := classifyStderr(c.diagnostics.Bytes()); klass != nil {
+					err = errors.Join(klass, err)
+				}
+			}
+
 			return errors.Join(err, closeErr)
 		}
 
@@ -1026,4 +1107,19 @@ func (c *Connection) awaitReady(ctx context.Context) error {
 
 		return errors.Join(ctx.Err(), closeErr)
 	}
+}
+
+func (c *Connection) markSessionExited() {
+	c.mu.Lock()
+	c.sessionExited = true
+	c.mu.Unlock()
+}
+
+func (c *Connection) exitedCleanly() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.sessionExited && !errors.Is(c.terminal, ErrProtocol) &&
+		!errors.Is(c.terminal, ErrOutputLimit) &&
+		!errors.Is(c.terminal, ErrShutdownIncomplete)
 }

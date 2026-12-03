@@ -460,18 +460,15 @@ func (s *Server) Bind(
 	}
 	defer op.close()
 
-	info, err := s.verifiedInfo(opCtx, op)
-	if err != nil {
-		return opError("Server.Bind", err)
-	}
-
 	args := bindArgs(table, key, opts)
+	g := s.serverGuard()
+
 	if len(commands.commands) == 0 {
 		_, err = s.execute(
 			opCtx,
 			op,
 			emptyPlan(command("bind-key", args...)),
-			newGuard(info.Identity),
+			g,
 			nil,
 		)
 
@@ -484,7 +481,7 @@ func (s *Server) Bind(
 		opCtx,
 		op,
 		plan{nodes: []wireNode{node}, mode: replyEmpty, allowStart: false},
-		newGuard(info.Identity),
+		g,
 		nil,
 	)
 

@@ -329,7 +329,9 @@ func TestOpenBSDReleaseIsNotTmuxVersion(t *testing.T) {
 	} {
 		d := &recordDecoder{
 			kind: "server",
-			raw:  map[string]string{"version": tc.version, schema.FeatureEvidence: tc.evidence},
+			record: rawRecord{
+				raw: map[string]string{"version": tc.version, schema.FeatureEvidence: tc.evidence},
+			},
 		}
 
 		_, err := daemonVersion(d)

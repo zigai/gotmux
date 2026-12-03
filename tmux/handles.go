@@ -576,8 +576,8 @@ func (s Session) Clients(ctx context.Context) ([]ClientInfo, error) {
 	}
 
 	out := make([]ClientInfo, 0, len(rows))
-	for _, m := range rows {
-		v, err := s.h.server.decodeClient(m, &s.h.origin)
+	for _, rec := range rows {
+		v, err := s.h.server.decodeClientRecord(rec, &s.h.origin)
 		if err != nil {
 			return nil, afterError("Session.Clients", err)
 		}

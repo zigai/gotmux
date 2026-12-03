@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -42,12 +43,14 @@ type Endpoint struct {
 // Server represents an explicitly configured tmux server target.
 // Subprocess operations are concurrency-safe and throttled by [Limits.Concurrent].
 type Server struct {
-	config   Config
-	endpoint Endpoint
-	runner   *runner
-	conn     *Connection
-	bound    *ServerIdentity
-	lifetime *Connection
+	config         Config
+	endpoint       Endpoint
+	runner         *runner
+	conn           *Connection
+	bound          *ServerIdentity
+	lifetime       *Connection
+	baseAllowStart []string
+	baseNoStart    []string
 }
 
 // String returns a human-readable representation of the endpoint socket path.
@@ -58,6 +61,20 @@ func (e Endpoint) String() string {
 	}
 
 	return filepath.Join(e.TempDir, "tmux-"+strconv.Itoa(e.UID), e.SocketName)
+}
+
+// ResolveEndpoint computes the canonical tmux [Endpoint] that [New] would target for cfg
+// without resolving binaries, checking working directory permissions, or allocating a [Server].
+func ResolveEndpoint(cfg Config) (Endpoint, error) {
+	if cfg.SocketPath != "" && cfg.SocketName != "" {
+		return Endpoint{}, invalid("choose SocketPath or SocketName")
+	}
+
+	return selectEndpoint(
+		cfg,
+		func(key string) (string, bool, error) { return envLookup(cfg.Env, key) },
+		func() (string, error) { return resolveBaseDir(cfg.Dir) },
+	)
 }
 
 // New validates and freezes configuration into an immutable [Server] handle.
@@ -73,12 +90,12 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 
-	env := cfg.Env
-	if env == nil {
+	var env []string
+	if cfg.Env == nil {
 		env = os.Environ()
+	} else {
+		env = append([]string{}, cfg.Env...)
 	}
-
-	env = append([]string{}, env...)
 
 	vars, err := parseEnvList(env)
 	if err != nil {
@@ -115,14 +132,20 @@ func New(cfg Config) (*Server, error) {
 	cfg.Env = env
 	cfg.ConfigFile = configFile
 
-	return &Server{
-		config:   cfg,
-		endpoint: endpoint,
-		runner:   newRunner(binary, env, dir, limits.Concurrent),
-		conn:     nil,
-		bound:    nil,
-		lifetime: nil,
-	}, nil
+	s := &Server{
+		config:         cfg,
+		endpoint:       endpoint,
+		runner:         newRunner(binary, env, dir, limits.Concurrent),
+		conn:           nil,
+		bound:          nil,
+		lifetime:       nil,
+		baseAllowStart: nil,
+		baseNoStart:    nil,
+	}
+	s.baseAllowStart = buildBaseArgs(cfg, endpoint, true)
+	s.baseNoStart = buildBaseArgs(cfg, endpoint, false)
+
+	return s, nil
 }
 
 // String returns a diagnostic summary of the server, including its target socket.
@@ -238,20 +261,38 @@ func (s *Server) signalDaemon(ctx context.Context, opName string, sig syscall.Si
 }
 
 func (s *Server) baseArgs(allowStart bool) []string {
-	args := []string{}
-	if s.config.UTF8 != UTF8Omit {
+	if !allowStart || s.bound != nil {
+		if s.baseNoStart != nil {
+			return s.baseNoStart
+		}
+
+		return buildBaseArgs(s.config, s.endpoint, false)
+	}
+
+	if s.baseAllowStart != nil {
+		return s.baseAllowStart
+	}
+
+	return buildBaseArgs(s.config, s.endpoint, true)
+}
+
+func buildBaseArgs(cfg Config, endpoint Endpoint, allowStart bool) []string {
+	const defaultBaseArgsCap = 8
+
+	args := make([]string, 0, defaultBaseArgsCap)
+	if cfg.UTF8 != UTF8Omit {
 		args = append(args, "-u")
 	}
 
-	if s.config.Colors256 {
+	if cfg.Colors256 {
 		args = append(args, "-2")
 	}
 
-	if s.config.LoginShell {
+	if cfg.LoginShell {
 		args = append(args, "-l")
 	}
 
-	switch s.config.LogLevel {
+	switch cfg.LogLevel {
 	case LogLevelVerbose:
 		args = append(args, "-v")
 	case LogLevelDebug:
@@ -259,25 +300,163 @@ func (s *Server) baseArgs(allowStart bool) []string {
 	case LogLevelNone:
 	}
 
-	if len(s.config.TerminalFeatures) > 0 {
-		args = append(args, "-T", strings.Join(s.config.TerminalFeatures, ","))
+	if len(cfg.TerminalFeatures) > 0 {
+		args = append(args, "-T", strings.Join(cfg.TerminalFeatures, ","))
 	}
 
-	if !allowStart || s.bound != nil {
+	if !allowStart {
 		args = append(args, "-N")
 	}
 
-	if s.endpoint.SocketPath != "" {
-		args = append(args, "-S", s.endpoint.SocketPath)
+	if endpoint.SocketPath != "" {
+		args = append(args, "-S", endpoint.SocketPath)
 	} else {
-		args = append(args, "-L", s.endpoint.SocketName)
+		args = append(args, "-L", endpoint.SocketName)
 	}
 
-	if s.config.ConfigFile != "" {
-		args = append(args, "-f", s.config.ConfigFile)
+	if cfg.ConfigFile != "" {
+		args = append(args, "-f", cfg.ConfigFile)
 	}
 
-	return args
+	return slices.Clip(args)
+}
+
+func selectEndpoint(
+	cfg Config,
+	getEnv func(string) (string, bool, error),
+	getDir func() (string, error),
+) (Endpoint, error) {
+	endpoint := Endpoint{SocketPath: "", SocketName: "", TempDir: "", UID: os.Getuid()}
+
+	switch {
+	case cfg.SocketPath != "":
+		if !filepath.IsAbs(cfg.SocketPath) || strings.ContainsRune(cfg.SocketPath, 0) {
+			return Endpoint{}, invalid("absolute SocketPath required")
+		}
+
+		endpoint.SocketPath = cfg.SocketPath
+
+		return endpoint, nil
+	case cfg.SocketName != "":
+		if !validSocketName(cfg.SocketName) {
+			return Endpoint{}, invalid("SocketName")
+		}
+
+		endpoint.SocketName = cfg.SocketName
+	default:
+		done, err := selectEnvEndpoint(getEnv, &endpoint)
+		if err != nil || done {
+			return endpoint, err
+		}
+	}
+
+	tmpDir, err := selectEndpointTempDir(getEnv, getDir)
+	if err != nil {
+		return Endpoint{}, err
+	}
+
+	endpoint.TempDir = tmpDir
+
+	return endpoint, nil
+}
+
+func selectEnvEndpoint(
+	getEnv func(string) (string, bool, error),
+	endpoint *Endpoint,
+) (bool, error) {
+	tmuxVar, hasTmux, err := getEnv("TMUX")
+	if err != nil {
+		return false, err
+	}
+
+	if !hasTmux || tmuxVar == "" {
+		endpoint.SocketName = "default"
+
+		return false, nil
+	}
+
+	paneVar, _, err := getEnv("TMUX_PANE")
+	if err != nil {
+		return false, err
+	}
+
+	hint, err := ParseTmuxVars(TmuxVars{TMUX: tmuxVar, TMUXPane: paneVar})
+	if err != nil {
+		return false, err
+	}
+
+	endpoint.SocketPath = hint.SocketPath
+
+	return true, nil
+}
+
+func selectEndpointTempDir(
+	getEnv func(string) (string, bool, error),
+	getDir func() (string, error),
+) (string, error) {
+	tmpVar, _, err := getEnv("TMUX_TMPDIR")
+	if err != nil {
+		return "", err
+	}
+
+	if tmpVar == "" || filepath.IsAbs(tmpVar) {
+		return resolveTempDir("", tmpVar), nil
+	}
+
+	dir, err := getDir()
+	if err != nil {
+		return "", err
+	}
+
+	return resolveTempDir(dir, tmpVar), nil
+}
+
+func resolveBaseDir(dir string) (string, error) {
+	if dir == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("working directory: %w", err)
+		}
+
+		return wd, nil
+	}
+
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("absolute directory: %w", err)
+	}
+
+	return abs, nil
+}
+
+func envLookup(env []string, key string) (string, bool, error) {
+	if env == nil {
+		v, ok := os.LookupEnv(key)
+
+		return v, ok, nil
+	}
+
+	prefix := key + "="
+	found := false
+	value := ""
+
+	for _, entry := range env {
+		name, _, ok := strings.Cut(entry, "=")
+		if !ok || name == "" || strings.ContainsRune(entry, 0) {
+			return "", false, invalid("malformed environment entry")
+		}
+
+		if strings.HasPrefix(entry, prefix) {
+			if found {
+				return "", false, invalid("duplicate environment key")
+			}
+
+			found = true
+			value = entry[len(prefix):]
+		}
+	}
+
+	return value, found, nil
 }
 
 func resolveDir(dir string) (string, error) {
@@ -352,36 +531,21 @@ func resolveEndpoint(
 	dir string,
 	env []string,
 ) (Endpoint, []string, error) {
-	endpoint := Endpoint{SocketPath: "", SocketName: "", TempDir: "", UID: os.Getuid()}
+	endpoint, err := selectEndpoint(
+		cfg,
+		func(key string) (string, bool, error) {
+			v, ok := vars[key]
 
-	switch {
-	case cfg.SocketPath != "":
-		if !filepath.IsAbs(cfg.SocketPath) || strings.ContainsRune(cfg.SocketPath, 0) {
-			return endpoint, nil, invalid("absolute SocketPath required")
-		}
-
-		endpoint.SocketPath = cfg.SocketPath
-	case cfg.SocketName != "":
-		if !validSocketName(cfg.SocketName) {
-			return endpoint, nil, invalid("SocketName")
-		}
-
-		endpoint.SocketName = cfg.SocketName
-	case vars["TMUX"] != "":
-		hint, err := ParseTmuxVars(TmuxVars{TMUX: vars["TMUX"], TMUXPane: vars["TMUX_PANE"]})
-		if err != nil {
-			return endpoint, nil, err
-		}
-
-		endpoint.SocketPath = hint.SocketPath
-	default:
-		endpoint.SocketName = "default"
+			return v, ok, nil
+		},
+		func() (string, error) { return dir, nil },
+	)
+	if err != nil {
+		return Endpoint{}, nil, err
 	}
 
 	if endpoint.SocketName != "" {
-		tmp := resolveTempDir(dir, vars["TMUX_TMPDIR"])
-		endpoint.TempDir = tmp
-		env = replaceEnv(env, "TMUX_TMPDIR", tmp)
+		env = replaceEnv(env, "TMUX_TMPDIR", endpoint.TempDir)
 	}
 
 	return endpoint, env, nil

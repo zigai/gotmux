@@ -1,6 +1,7 @@
 package tmux
 
 import (
+	"bytes"
 	"context"
 	"slices"
 	"strings"
@@ -10,22 +11,33 @@ import (
 
 // Batch collects typed mutations for one [Server] and executes them in order in a single
 // tmux command list (one subprocess, or one control-mode request). When any added handle
-// carries a verified daemon, client, or window-link identity (or [Batch.GuardServer] is
-// called), [Batch.Run] guards the entire batch against server restart or target reuse
-// before running the first command.
+// carries a verified daemon, client, pane, or window-link identity (or [Batch.GuardServer],
+// [Batch.GuardPane], or [Batch.GuardClientWritable] is called), [Batch.Run] guards the
+// entire batch against server restart or target reuse before running the first command.
 //
 // tmux executes commands sequentially without transactional rollback: if command N fails,
 // commands 0 through N-1 remain in effect.
 type Batch struct {
-	server *Server
-	nodes  []wireNode
-	guard  *guard
-	err    error
+	server         *Server
+	nodes          []wireNode
+	guard          *guard
+	input          []byte
+	hasWriteBuffer bool
+	writeBufferIdx int
+	err            error
 }
 
 // Batch returns a new empty [Batch] targeting this server.
 func (s *Server) Batch() *Batch {
-	return &Batch{server: s, nodes: nil, guard: nil, err: nil}
+	return &Batch{
+		server:         s,
+		nodes:          nil,
+		guard:          nil,
+		input:          nil,
+		hasWriteBuffer: false,
+		writeBufferIdx: 0,
+		err:            nil,
+	}
 }
 
 // Len returns the number of commands queued in the batch.
@@ -55,7 +67,83 @@ func (b *Batch) GuardServer(id ServerIdentity) *Batch {
 		return b
 	}
 
+	if err := b.server.validateBoundIdentity(id); err != nil {
+		b.fail(err)
+
+		return b
+	}
+
 	b.mergeGuard(newGuard(id))
+
+	return b
+}
+
+// GuardPane fences the batch against the target pane disappearing or changing incarnation
+// (window, session, PID, TTY, or dead state). Returns [ErrPaneChanged] before executing
+// any queued command if the pane no longer matches info.
+func (b *Batch) GuardPane(info PaneInfo) *Batch {
+	if !b.addHandle(info.h) {
+		return b
+	}
+
+	if !info.ID.Valid() || !info.WindowID.Valid() {
+		b.fail(ErrInvalidHandle)
+
+		return b
+	}
+
+	sid, _ := info.SessionID.Get()
+	check := paneCheck{
+		id:        info.ID,
+		windowID:  info.WindowID,
+		sessionID: sid,
+		pid:       info.PID,
+		tty:       info.TTY,
+		dead:      info.Dead,
+	}
+
+	g := info.h.guard()
+	if g == nil {
+		g = versionGuard()
+	}
+
+	g.panes = append(g.panes, check)
+	b.mergeGuard(g)
+
+	return b
+}
+
+// GuardClientWritable fences the batch against the target client disconnecting, changing
+// identity, becoming read-only, or leaving its observed session. Returns [ErrClientChanged]
+// before executing any queued command if the client no longer matches.
+func (b *Batch) GuardClientWritable(info ClientInfo) *Batch {
+	if !b.addHandle(info.h) {
+		return b
+	}
+
+	if !info.Name.Valid() || info.PID <= 0 || info.Created.IsZero() {
+		b.fail(ErrInvalidHandle)
+
+		return b
+	}
+
+	sid, _ := info.SessionID.Get()
+	check := clientCheck{
+		name:            info.Name,
+		pid:             info.PID,
+		created:         info.Created.Unix(),
+		requireWritable: true,
+		allowControl:    info.Control,
+		sessionID:       sid,
+	}
+
+	g := info.h.guard()
+	if g == nil {
+		g = versionGuard()
+	}
+
+	g.clients = []clientCheck{check}
+	b.mergeGuard(g)
 
 	return b
 }
@@ -171,24 +259,567 @@ func (b *Batch) SelectPane(pane Pane, opts SelectPaneOptions) *Batch {
 	return b
 }
 
+// SetPaneTitle queues updating pane's title string (select-pane -T).
+func (b *Batch) SetPaneTitle(pane Pane, title string) *Batch {
+	if !b.addHandle(pane.h) {
+		return b
+	}
+
+	v, err := literal(title)
+	if err != nil {
+		b.fail(err)
+
+		return b
+	}
+
+	b.nodes = append(b.nodes, leaf(command("select-pane", "-t", pane.h.id, "-T", v)))
+
+	return b
+}
+
+// RenameWindow queues renaming window (rename-window).
+func (b *Batch) RenameWindow(window Window, name string) *Batch {
+	if !b.addHandle(window.h) {
+		return b
+	}
+
+	if err := windowName(name); err != nil {
+		b.fail(err)
+
+		return b
+	}
+
+	v, err := literal(name)
+	if err != nil {
+		b.fail(err)
+
+		return b
+	}
+
+	b.nodes = append(b.nodes, leaf(command("rename-window", "-t", window.h.id, "--", v)))
+
+	return b
+}
+
+// RenameSession queues renaming session (rename-session).
+func (b *Batch) RenameSession(session Session, name string) *Batch {
+	if !b.addHandle(session.h) {
+		return b
+	}
+
+	if err := sessionName(name, false); err != nil {
+		b.fail(err)
+
+		return b
+	}
+
+	b.nodes = append(
+		b.nodes,
+		leaf(command("rename-session", "-t", session.h.id, "--", wire.LiteralFormat(name))),
+	)
+
+	return b
+}
+
+// KillPane queues terminating pane (kill-pane).
+func (b *Batch) KillPane(pane Pane) *Batch {
+	if !b.addHandle(pane.h) {
+		return b
+	}
+
+	b.nodes = append(b.nodes, leaf(command("kill-pane", "-t", pane.h.id)))
+
+	return b
+}
+
+// KillWindow queues destroying window across all sessions where it is linked (kill-window).
+func (b *Batch) KillWindow(window Window) *Batch {
+	if !b.addHandle(window.h) {
+		return b
+	}
+
+	b.nodes = append(b.nodes, leaf(command("kill-window", "-t", window.h.id)))
+
+	return b
+}
+
+// KillSession queues terminating session (kill-session).
+func (b *Batch) KillSession(session Session) *Batch {
+	if !b.addHandle(session.h) {
+		return b
+	}
+
+	b.nodes = append(b.nodes, leaf(command("kill-session", "-t", session.h.id)))
+
+	return b
+}
+
+// ResizeWindow queues resizing window (resize-window).
+func (b *Batch) ResizeWindow(window Window, size Size) *Batch {
+	if !b.addHandle(window.h) {
+		return b
+	}
+
+	args, err := resizeArgs(window.h.id, size)
+	if err != nil {
+		b.fail(err)
+
+		return b
+	}
+
+	b.nodes = append(b.nodes, leaf(command("resize-window", args...)))
+
+	return b
+}
+
+// ResizePane queues resizing pane (resize-pane).
+func (b *Batch) ResizePane(pane Pane, size Size) *Batch {
+	if !b.addHandle(pane.h) {
+		return b
+	}
+
+	args, err := resizeArgs(pane.h.id, size)
+	if err != nil {
+		b.fail(err)
+
+		return b
+	}
+
+	b.nodes = append(b.nodes, leaf(command("resize-pane", args...)))
+
+	return b
+}
+
+// SelectLayout queues applying a named or serialized layout to window (select-layout).
+func (b *Batch) SelectLayout(window Window, layout Layout) *Batch {
+	if !b.addHandle(window.h) {
+		return b
+	}
+
+	if layout == "" || !wire.ValidString(string(layout)) {
+		b.fail(invalid("layout"))
+
+		return b
+	}
+
+	b.nodes = append(
+		b.nodes,
+		leaf(command("select-layout", "-t", window.h.id, "--", string(layout))),
+	)
+
+	return b
+}
+
+// RespawnPane queues re-executing a command in pane (respawn-pane).
+func (b *Batch) RespawnPane(pane Pane, opts RespawnOptions) *Batch {
+	if !b.addHandle(pane.h) {
+		return b
+	}
+
+	args, err := respawnArgs(pane.h.id, opts)
+	if err != nil {
+		b.fail(err)
+
+		return b
+	}
+
+	b.nodes = append(b.nodes, leaf(command("respawn-pane", args...)))
+
+	return b
+}
+
+// SendKeys queues sending key symbols into pane (send-keys).
+func (b *Batch) SendKeys(pane Pane, opts SendKeysOptions, keys ...Key) *Batch {
+	if !b.addHandle(pane.h) {
+		return b
+	}
+
+	flagArgs, err := sendKeysFlagArgs(opts)
+	if err != nil {
+		b.fail(err)
+
+		return b
+	}
+
+	if len(keys) == 0 && !opts.Reset && !opts.MouseForward {
+		return b
+	}
+
+	args := append([]string{"-t", pane.h.id}, flagArgs...)
+
+	if len(keys) > 0 {
+		if err := validateKeyList(keys, opts.Hex); err != nil {
+			b.fail(err)
+
+			return b
+		}
+
+		args = append(args, "--")
+		for _, k := range keys {
+			args = append(args, string(k))
+		}
+	}
+
+	b.nodes = append(b.nodes, leaf(command("send-keys", args...)))
+
+	return b
+}
+
+// SendText queues sending literal text into pane (send-keys -l unless Hex or ExpandFormat is set).
+func (b *Batch) SendText(pane Pane, text string, opts SendKeysOptions) *Batch {
+	if !b.addHandle(pane.h) {
+		return b
+	}
+
+	if !wire.ValidString(text) {
+		b.fail(invalid("text contains NUL; use a binary buffer"))
+
+		return b
+	}
+
+	flagArgs, err := sendKeysFlagArgs(opts)
+	if err != nil {
+		b.fail(err)
+
+		return b
+	}
+
+	if text == "" && !opts.Reset && !opts.MouseForward {
+		return b
+	}
+
+	textArgs, err := sendTextArgs(text, opts.Hex)
+	if err != nil {
+		b.fail(err)
+
+		return b
+	}
+
+	args := append([]string{"-t", pane.h.id}, flagArgs...)
+	if !opts.Hex && !opts.ExpandFormat {
+		args = append(args, "-l")
+	}
+
+	args = append(args, textArgs...)
+	b.nodes = append(b.nodes, leaf(command("send-keys", args...)))
+
+	return b
+}
+
+// WriteBuffer queues loading binary data into buf via stdin (load-buffer -- -).
+// At most one WriteBuffer may be queued per batch; requires subprocess transport.
+func (b *Batch) WriteBuffer(buf BufferRef, data []byte) *Batch {
+	if !b.ready() {
+		return b
+	}
+
+	if b.server.conn != nil {
+		b.fail(unsupportedControl("stdin transport", ErrTransportUnsupported))
+
+		return b
+	}
+
+	if len(data) == 0 {
+		b.fail(unsupported("zero-length buffer replacement is not representable in stock tmux"))
+
+		return b
+	}
+
+	if int64(len(data)) > b.server.config.Limits.InputBytes {
+		b.fail(ErrInputLimit)
+
+		return b
+	}
+
+	if b.hasWriteBuffer {
+		b.fail(invalid("at most one WriteBuffer per batch"))
+
+		return b
+	}
+
+	args, err := buf.args()
+	if err != nil {
+		b.fail(err)
+
+		return b
+	}
+
+	args = append(args, "--", "-")
+	b.input = bytes.Clone(data)
+	b.hasWriteBuffer = true
+	b.writeBufferIdx = len(b.nodes)
+	b.nodes = append(b.nodes, leaf(command("load-buffer", args...)))
+
+	return b
+}
+
+// PasteBuffer queues pasting buf into pane (paste-buffer).
+func (b *Batch) PasteBuffer(pane Pane, buf BufferRef, opts PasteOptions) *Batch {
+	if !b.addHandle(pane.h) {
+		return b
+	}
+
+	args, err := buf.args()
+	if err != nil {
+		b.fail(err)
+
+		return b
+	}
+
+	flags, err := pasteFlags(opts)
+	if err != nil {
+		b.fail(err)
+
+		return b
+	}
+
+	args = append(args, "-t", pane.h.id)
+	args = append(args, flags...)
+	b.nodes = append(b.nodes, leaf(command("paste-buffer", args...)))
+
+	return b
+}
+
+// DeleteBuffer queues removing buf from the server's buffer stack (delete-buffer).
+func (b *Batch) DeleteBuffer(buf BufferRef) *Batch {
+	if !b.ready() {
+		return b
+	}
+
+	args, err := buf.args()
+	if err != nil {
+		b.fail(err)
+
+		return b
+	}
+
+	b.nodes = append(b.nodes, leaf(command("delete-buffer", args...)))
+
+	return b
+}
+
+// SetServerOption queues setting a server-scoped option (set-option -s).
+func (b *Batch) SetServerOption(name string, opts SetOptionOptions) *Batch {
+	return b.setOption([]string{"-s"}, name, opts)
+}
+
+// UnsetServerOption queues unsetting a server-scoped option (set-option -s -u).
+func (b *Batch) UnsetServerOption(name string, opts UnsetOptionOptions) *Batch {
+	return b.unsetOption([]string{"-s"}, name, opts)
+}
+
 // SetServerUserOption queues setting a server-scoped @user option (set-option -s).
 func (b *Batch) SetServerUserOption(name string, value string) *Batch {
-	return b.setUserOption("-s", name, value)
+	return b.setUserOption([]string{"-s"}, name, value)
 }
 
 // UnsetServerUserOption queues unsetting a server-scoped @user option (set-option -s -u).
 func (b *Batch) UnsetServerUserOption(name string) *Batch {
-	return b.unsetUserOption("-s", name)
+	return b.unsetUserOption([]string{"-s"}, name)
+}
+
+// SetGlobalSessionOption queues setting a global session option (set-option -g).
+func (b *Batch) SetGlobalSessionOption(name string, opts SetOptionOptions) *Batch {
+	return b.setOption([]string{"-g"}, name, opts)
+}
+
+// UnsetGlobalSessionOption queues unsetting a global session option (set-option -g -u).
+func (b *Batch) UnsetGlobalSessionOption(name string, opts UnsetOptionOptions) *Batch {
+	return b.unsetOption([]string{"-g"}, name, opts)
 }
 
 // SetGlobalSessionUserOption queues setting a global session @user option (set-option -g).
 func (b *Batch) SetGlobalSessionUserOption(name string, value string) *Batch {
-	return b.setUserOption("-g", name, value)
+	return b.setUserOption([]string{"-g"}, name, value)
 }
 
 // UnsetGlobalSessionUserOption queues unsetting a global session @user option (set-option -g -u).
 func (b *Batch) UnsetGlobalSessionUserOption(name string) *Batch {
-	return b.unsetUserOption("-g", name)
+	return b.unsetUserOption([]string{"-g"}, name)
+}
+
+// SetGlobalWindowOption queues setting a global window option (set-option -g -w).
+func (b *Batch) SetGlobalWindowOption(name string, opts SetOptionOptions) *Batch {
+	return b.setOption([]string{"-g", "-w"}, name, opts)
+}
+
+// UnsetGlobalWindowOption queues unsetting a global window option (set-option -g -w -u).
+func (b *Batch) UnsetGlobalWindowOption(name string, opts UnsetOptionOptions) *Batch {
+	return b.unsetOption([]string{"-g", "-w"}, name, opts)
+}
+
+// SetGlobalWindowUserOption queues setting a global window @user option (set-option -g -w).
+func (b *Batch) SetGlobalWindowUserOption(name string, value string) *Batch {
+	return b.setUserOption([]string{"-g", "-w"}, name, value)
+}
+
+// UnsetGlobalWindowUserOption queues unsetting a global window @user option (set-option -g -w -u).
+func (b *Batch) UnsetGlobalWindowUserOption(name string) *Batch {
+	return b.unsetUserOption([]string{"-g", "-w"}, name)
+}
+
+// SetSessionOption queues setting a session-scoped option (set-option -t).
+func (b *Batch) SetSessionOption(session Session, name string, opts SetOptionOptions) *Batch {
+	if !b.addHandle(session.h) {
+		return b
+	}
+
+	return b.setOption([]string{"-t", session.h.id}, name, opts)
+}
+
+// UnsetSessionOption queues unsetting a session-scoped option (set-option -t -u).
+func (b *Batch) UnsetSessionOption(session Session, name string, opts UnsetOptionOptions) *Batch {
+	if !b.addHandle(session.h) {
+		return b
+	}
+
+	return b.unsetOption([]string{"-t", session.h.id}, name, opts)
+}
+
+// SetSessionUserOption queues setting a session-scoped @user option (set-option -t).
+func (b *Batch) SetSessionUserOption(session Session, name string, value string) *Batch {
+	if !b.addHandle(session.h) {
+		return b
+	}
+
+	return b.setUserOption([]string{"-t", session.h.id}, name, value)
+}
+
+// UnsetSessionUserOption queues unsetting a session-scoped @user option (set-option -t -u).
+func (b *Batch) UnsetSessionUserOption(session Session, name string) *Batch {
+	if !b.addHandle(session.h) {
+		return b
+	}
+
+	return b.unsetUserOption([]string{"-t", session.h.id}, name)
+}
+
+// SetWindowOption queues setting a window-scoped option (set-option -w -t).
+func (b *Batch) SetWindowOption(window Window, name string, opts SetOptionOptions) *Batch {
+	if !b.addHandle(window.h) {
+		return b
+	}
+
+	return b.setOption([]string{"-w", "-t", window.h.id}, name, opts)
+}
+
+// UnsetWindowOption queues unsetting a window-scoped option (set-option -w -t -u).
+func (b *Batch) UnsetWindowOption(window Window, name string, opts UnsetOptionOptions) *Batch {
+	if !b.addHandle(window.h) {
+		return b
+	}
+
+	return b.unsetOption([]string{"-w", "-t", window.h.id}, name, opts)
+}
+
+// SetWindowUserOption queues setting a window-scoped @user option (set-option -w -t).
+func (b *Batch) SetWindowUserOption(window Window, name string, value string) *Batch {
+	if !b.addHandle(window.h) {
+		return b
+	}
+
+	return b.setUserOption([]string{"-w", "-t", window.h.id}, name, value)
+}
+
+// UnsetWindowUserOption queues unsetting a window-scoped @user option (set-option -w -t -u).
+func (b *Batch) UnsetWindowUserOption(window Window, name string) *Batch {
+	if !b.addHandle(window.h) {
+		return b
+	}
+
+	return b.unsetUserOption([]string{"-w", "-t", window.h.id}, name)
+}
+
+// SetPaneOption queues setting a pane-scoped option (set-option -p -t).
+func (b *Batch) SetPaneOption(pane Pane, name string, opts SetOptionOptions) *Batch {
+	if !b.addHandle(pane.h) {
+		return b
+	}
+
+	return b.setOption([]string{"-p", "-t", pane.h.id}, name, opts)
+}
+
+// UnsetPaneOption queues unsetting a pane-scoped option (set-option -p -t -u).
+func (b *Batch) UnsetPaneOption(pane Pane, name string, opts UnsetOptionOptions) *Batch {
+	if !b.addHandle(pane.h) {
+		return b
+	}
+
+	return b.unsetOption([]string{"-p", "-t", pane.h.id}, name, opts)
+}
+
+// SetPaneUserOption queues setting a pane-scoped @user option (set-option -p -t).
+func (b *Batch) SetPaneUserOption(pane Pane, name string, value string) *Batch {
+	if !b.addHandle(pane.h) {
+		return b
+	}
+
+	return b.setUserOption([]string{"-p", "-t", pane.h.id}, name, value)
+}
+
+// UnsetPaneUserOption queues unsetting a pane-scoped @user option (set-option -p -t -u).
+func (b *Batch) UnsetPaneUserOption(pane Pane, name string) *Batch {
+	if !b.addHandle(pane.h) {
+		return b
+	}
+
+	return b.unsetUserOption([]string{"-p", "-t", pane.h.id}, name)
+}
+
+// SetServerEnvironment queues setting a global server environment variable (set-environment -g).
+func (b *Batch) SetServerEnvironment(name string, value string) *Batch {
+	return b.changeEnv([]string{"-g"}, name, value, "")
+}
+
+// SetServerHiddenEnvironment queues setting a hidden global environment variable (set-environment -g -h).
+func (b *Batch) SetServerHiddenEnvironment(name string, value string) *Batch {
+	return b.changeEnv([]string{"-g"}, name, value, "-h")
+}
+
+// UnsetServerEnvironment queues unsetting a global environment variable (set-environment -g -u).
+func (b *Batch) UnsetServerEnvironment(name string) *Batch {
+	return b.changeEnv([]string{"-g"}, name, "", "-u")
+}
+
+// RemoveServerEnvironment queues marking a global environment variable for removal (set-environment -g -r).
+func (b *Batch) RemoveServerEnvironment(name string) *Batch {
+	return b.changeEnv([]string{"-g"}, name, "", "-r")
+}
+
+// SetSessionEnvironment queues setting a session environment variable (set-environment -t).
+func (b *Batch) SetSessionEnvironment(session Session, name string, value string) *Batch {
+	if !b.addHandle(session.h) {
+		return b
+	}
+
+	return b.changeEnv([]string{"-t", session.h.id}, name, value, "")
+}
+
+// SetSessionHiddenEnvironment queues setting a hidden session environment variable (set-environment -t -h).
+func (b *Batch) SetSessionHiddenEnvironment(session Session, name string, value string) *Batch {
+	if !b.addHandle(session.h) {
+		return b
+	}
+
+	return b.changeEnv([]string{"-t", session.h.id}, name, value, "-h")
+}
+
+// UnsetSessionEnvironment queues unsetting a session environment variable (set-environment -t -u).
+func (b *Batch) UnsetSessionEnvironment(session Session, name string) *Batch {
+	if !b.addHandle(session.h) {
+		return b
+	}
+
+	return b.changeEnv([]string{"-t", session.h.id}, name, "", "-u")
+}
+
+// RemoveSessionEnvironment queues marking a session environment variable for removal (set-environment -t -r).
+func (b *Batch) RemoveSessionEnvironment(session Session, name string) *Batch {
+	if !b.addHandle(session.h) {
+		return b
+	}
+
+	return b.changeEnv([]string{"-t", session.h.id}, name, "", "-r")
 }
 
 // Run executes all queued mutations in a single tmux round trip.
@@ -213,10 +844,61 @@ func (b *Batch) Run(ctx context.Context) error {
 		return nil
 	}
 
-	p := plan{nodes: slices.Clone(b.nodes), mode: replyEmpty, allowStart: false}
-	_, err = b.server.execute(opCtx, op, p, b.guard, nil)
+	if !b.hasWriteBuffer || b.writeBufferIdx == len(b.nodes)-1 {
+		p := plan{nodes: slices.Clone(b.nodes), mode: replyEmpty, allowStart: false}
+		_, err = b.server.execute(opCtx, op, p, b.guard, b.input)
 
-	return opError(label, err)
+		return opError(label, err)
+	}
+
+	return opError(label, b.runSplitWriteBuffer(opCtx, op))
+}
+
+func (b *Batch) runSplitWriteBuffer(ctx context.Context, op *operation) error {
+	step1Guard, step2Guard, err := b.splitWriteBufferGuards(ctx, op)
+	if err != nil {
+		return err
+	}
+
+	first := plan{
+		nodes:      slices.Clone(b.nodes[:b.writeBufferIdx+1]),
+		mode:       replyEmpty,
+		allowStart: false,
+	}
+	if _, err := b.server.execute(ctx, op, first, step1Guard, b.input); err != nil {
+		return err
+	}
+
+	rest := plan{
+		nodes:      slices.Clone(b.nodes[b.writeBufferIdx+1:]),
+		mode:       replyEmpty,
+		allowStart: false,
+	}
+	_, err = b.server.execute(ctx, op, rest, step2Guard, nil)
+
+	return err
+}
+
+func (b *Batch) splitWriteBufferGuards(
+	ctx context.Context,
+	op *operation,
+) (*guard, *guard, error) {
+	if b.guard != nil && !b.guard.versionOnly {
+		return b.guard, newGuard(b.guard.identity), nil
+	}
+
+	if b.server.bound != nil && b.server.bound.valid() {
+		return b.guard, newGuard(*b.server.bound), nil
+	}
+
+	info, err := b.server.verifiedInfo(ctx, op)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	g := newGuard(info.Identity)
+
+	return g, g, nil
 }
 
 func (b *Batch) ready() bool {
@@ -248,21 +930,8 @@ func (b *Batch) addHandle(h handle) bool {
 		return false
 	}
 
-	if err := h.check(); err != nil {
+	if err := b.server.validateHandle(h); err != nil {
 		b.fail(err)
-
-		return false
-	}
-
-	if h.server.endpoint != b.server.endpoint ||
-		(h.server.lifetime != nil && b.server.lifetime != nil && h.server.lifetime != b.server.lifetime) {
-		b.fail(ErrInvalidHandle)
-
-		return false
-	}
-
-	if b.server.conn != nil && h.origin.valid() && h.origin.Generation != b.server.conn.generation {
-		b.fail(ErrInvalidHandle)
 
 		return false
 	}
@@ -279,34 +948,113 @@ func (b *Batch) mergeGuard(g *guard) {
 
 	if b.guard == nil {
 		b.guard = &guard{
-			identity: g.identity,
-			links:    slices.Clone(g.links),
-			clients:  slices.Clone(g.clients),
+			identity:    g.identity,
+			versionOnly: g.versionOnly,
+			links:       slices.Clone(g.links),
+			clients:     slices.Clone(g.clients),
+			panes:       slices.Clone(g.panes),
 		}
 
 		return
 	}
 
-	if !b.guard.identity.sameDaemon(g.identity) {
-		b.fail(ErrInvalidHandle)
+	if !g.versionOnly {
+		if b.guard.versionOnly {
+			b.guard.identity = g.identity
+			b.guard.versionOnly = false
+		} else if !b.guard.identity.sameDaemon(g.identity) {
+			b.fail(ErrInvalidHandle)
 
-		return
-	}
-
-	for _, c := range g.clients {
-		if !slices.Contains(b.guard.clients, c) {
-			b.guard.clients = append(b.guard.clients, c)
+			return
 		}
 	}
 
-	for _, l := range g.links {
+	b.mergeClients(g.clients)
+	b.mergeLinks(g.links)
+	b.mergePanes(g.panes)
+}
+
+func (b *Batch) mergeClients(clients []clientCheck) {
+	for _, c := range clients {
+		b.mergeOneClient(c)
+	}
+}
+
+func (b *Batch) mergeOneClient(c clientCheck) {
+	for i, existing := range b.guard.clients {
+		if existing == c {
+			return
+		}
+
+		if existing.name != c.name || existing.pid != c.pid || existing.created != c.created {
+			continue
+		}
+
+		if !existing.requireWritable && c.requireWritable {
+			b.guard.clients[i] = c
+
+			return
+		}
+
+		if existing.requireWritable && !c.requireWritable {
+			return
+		}
+	}
+
+	b.guard.clients = append(b.guard.clients, c)
+}
+
+func (b *Batch) mergeLinks(links []linkCheck) {
+	for _, l := range links {
 		if !slices.Contains(b.guard.links, l) {
 			b.guard.links = append(b.guard.links, l)
 		}
 	}
 }
 
-func (b *Batch) setUserOption(scopeFlag string, name string, value string) *Batch {
+func (b *Batch) mergePanes(panes []paneCheck) {
+	for _, p := range panes {
+		if !slices.Contains(b.guard.panes, p) {
+			b.guard.panes = append(b.guard.panes, p)
+		}
+	}
+}
+
+func (b *Batch) setOption(scopeArgs []string, name string, opts SetOptionOptions) *Batch {
+	if !b.ready() {
+		return b
+	}
+
+	args, err := setOptionArgs(scopeArgs, name, opts)
+	if err != nil {
+		b.fail(err)
+
+		return b
+	}
+
+	b.nodes = append(b.nodes, leaf(command("set-option", args...)))
+
+	return b
+}
+
+func (b *Batch) unsetOption(scopeArgs []string, name string, opts UnsetOptionOptions) *Batch {
+	if !b.ready() {
+		return b
+	}
+
+	args, err := unsetOptionArgs(scopeArgs, name, opts)
+	if err != nil {
+		b.fail(err)
+
+		return b
+	}
+
+	b.nodes = append(b.nodes, leaf(command("set-option", args...)))
+
+	return b
+}
+
+func (b *Batch) setUserOption(scopeArgs []string, name string, value string) *Batch {
 	if !b.ready() {
 		return b
 	}
@@ -323,12 +1071,13 @@ func (b *Batch) setUserOption(scopeFlag string, name string, value string) *Batc
 		return b
 	}
 
-	b.nodes = append(b.nodes, leaf(command("set-option", scopeFlag, "--", name, value)))
+	args := append(append([]string{}, scopeArgs...), "--", name, value)
+	b.nodes = append(b.nodes, leaf(command("set-option", args...)))
 
 	return b
 }
 
-func (b *Batch) unsetUserOption(scopeFlag string, name string) *Batch {
+func (b *Batch) unsetUserOption(scopeArgs []string, name string) *Batch {
 	if !b.ready() {
 		return b
 	}
@@ -339,7 +1088,25 @@ func (b *Batch) unsetUserOption(scopeFlag string, name string) *Batch {
 		return b
 	}
 
-	b.nodes = append(b.nodes, leaf(command("set-option", scopeFlag, "-u", "--", name)))
+	args := append(append([]string{}, scopeArgs...), "-u", "--", name)
+	b.nodes = append(b.nodes, leaf(command("set-option", args...)))
+
+	return b
+}
+
+func (b *Batch) changeEnv(scopeArgs []string, name string, value string, flag string) *Batch {
+	if !b.ready() {
+		return b
+	}
+
+	args, err := setEnvironmentArgs(scopeArgs, name, value, flag)
+	if err != nil {
+		b.fail(err)
+
+		return b
+	}
+
+	b.nodes = append(b.nodes, leaf(command("set-environment", args...)))
 
 	return b
 }

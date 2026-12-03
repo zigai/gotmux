@@ -126,6 +126,10 @@ type (
 
 		// AlternateScreenOnly captures from the alternate screen buffer only if active (-F flag).
 		AlternateScreenOnly bool
+
+		// OmitTitle skips querying #{pane_title} during [Server.CapturePanes], leaving
+		// [CaptureResult.Title] empty to reduce command size and round-trip overhead.
+		OmitTitle bool
 	}
 
 	// CopyModeOptions configures entering or exiting copy mode on a pane.

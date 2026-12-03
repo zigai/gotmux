@@ -5,8 +5,6 @@ import (
 	"bytes"
 	"errors"
 	"io"
-	"strconv"
-	"strings"
 
 	"github.com/zigai/gotmux/internal/wire"
 )
@@ -42,28 +40,94 @@ type controlStreamReader struct {
 }
 
 func frameHeader(line []byte, kind string) (frameID, error) {
-	fields := strings.Fields(strings.TrimSuffix(string(line), "\n"))
-	if len(fields) != 4 || fields[0] != "%"+kind {
+	rest, ok := stripFramePrefix(line, kind)
+	if !ok {
 		return frameID{}, ErrProtocol
 	}
 
 	var id frameID
 
-	vals := []*uint64{&id.time, &id.number, &id.flags}
-	for i, v := range vals {
-		n, err := strconv.ParseUint(fields[i+1], 10, 64)
-		if err != nil {
-			return frameID{}, ErrProtocol
-		}
-
-		*v = n
+	id.time, rest, ok = scanFrameUint(rest)
+	if !ok {
+		return frameID{}, ErrProtocol
 	}
 
-	if id.flags > 1 {
+	id.number, rest, ok = scanFrameUint(rest)
+	if !ok {
+		return frameID{}, ErrProtocol
+	}
+
+	id.flags, rest, ok = scanFrameUint(rest)
+	if !ok || id.flags > 1 || !isOnlyFrameSpace(rest) {
 		return frameID{}, ErrProtocol
 	}
 
 	return id, nil
+}
+
+func stripFramePrefix(line []byte, kind string) ([]byte, bool) {
+	if len(line) > 0 && line[len(line)-1] == '\n' {
+		line = line[:len(line)-1]
+	}
+
+	if len(line) <= len(kind)+1 || line[0] != '%' {
+		return nil, false
+	}
+
+	rest := line[1:]
+	if string(rest[:len(kind)]) != kind || !isFrameSpace(rest[len(kind)]) {
+		return nil, false
+	}
+
+	return rest[len(kind):], true
+}
+
+func isOnlyFrameSpace(b []byte) bool {
+	for _, ch := range b {
+		if !isFrameSpace(ch) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func isFrameSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r'
+}
+
+func scanFrameUint(b []byte) (uint64, []byte, bool) {
+	i := 0
+	for i < len(b) && isFrameSpace(b[i]) {
+		i++
+	}
+
+	if i == len(b) {
+		return 0, nil, false
+	}
+
+	var (
+		val    uint64
+		digits int
+	)
+
+	for i < len(b) && !isFrameSpace(b[i]) {
+		ch := b[i]
+		if ch < '0' || ch > '9' {
+			return 0, nil, false
+		}
+
+		digit := uint64(ch - '0')
+		if val > (^uint64(0)-digit)/10 {
+			return 0, nil, false
+		}
+
+		val = val*10 + digit //nolint:mnd // base 10 conversion
+		digits++
+		i++
+	}
+
+	return val, b[i:], digits > 0
 }
 
 func isDSCTrailer(b []byte) bool {
@@ -75,7 +139,40 @@ func boundedLine(r *bufio.Reader, limit int64) ([]byte, error) {
 		return nil, ErrOutputLimit
 	}
 
-	var out []byte
+	part, err := r.ReadSlice('\n')
+	if int64(len(part)) > limit {
+		return nil, ErrOutputLimit
+	}
+
+	if err == nil {
+		return finishBoundedLine(part)
+	}
+
+	if !errors.Is(err, bufio.ErrBufferFull) {
+		return finishBoundedLineErr(part, err)
+	}
+
+	return readLongBoundedLine(r, part, limit)
+}
+
+func finishBoundedLine(line []byte) ([]byte, error) {
+	if isDSCTrailer(line) {
+		return nil, io.EOF
+	}
+
+	return line, nil
+}
+
+func finishBoundedLineErr(line []byte, err error) ([]byte, error) {
+	if errors.Is(err, io.EOF) && isDSCTrailer(line) {
+		return nil, io.EOF
+	}
+
+	return nil, err
+}
+
+func readLongBoundedLine(r *bufio.Reader, first []byte, limit int64) ([]byte, error) {
+	out := append([]byte(nil), first...)
 
 	for {
 		part, err := r.ReadSlice('\n')
@@ -85,19 +182,11 @@ func boundedLine(r *bufio.Reader, limit int64) ([]byte, error) {
 
 		out = append(out, part...)
 		if err == nil {
-			if isDSCTrailer(out) {
-				return nil, io.EOF
-			}
-
-			return out, nil
+			return finishBoundedLine(out)
 		}
 
 		if !errors.Is(err, bufio.ErrBufferFull) {
-			if errors.Is(err, io.EOF) && isDSCTrailer(out) {
-				return nil, io.EOF
-			}
-
-			return nil, err //nolint:wrapcheck // bufio.Reader error is propagated directly
+			return finishBoundedLineErr(out, err)
 		}
 	}
 }
@@ -159,24 +248,6 @@ func isAllowedMarker(line []byte) bool {
 	return bytes.HasPrefix(line, []byte("TGO-GUARD-1:")) ||
 		bytes.HasPrefix(line, []byte("TGO-DONE:")) ||
 		bytes.HasPrefix(line, []byte("TGO-READY:"))
-}
-
-func readRecordWireChunk(r *bufio.Reader, left int64) ([]byte, error) {
-	wireChunk, err := wire.ReadRecordWire(r, left)
-	if err != nil {
-		if errors.Is(err, wire.ErrRecord) {
-			rest, readErr := boundedLine(r, left-int64(len(wireChunk)))
-			if readErr != nil {
-				return nil, errors.Join(ErrProtocol, err, readErr)
-			}
-
-			return append(wireChunk, rest...), nil
-		}
-
-		return nil, errors.Join(ErrProtocol, err)
-	}
-
-	return wireChunk, nil
 }
 
 func checkFrameEnd(line []byte, ending string, id frameID, ordinary bool) (bool, error) {
@@ -295,14 +366,30 @@ func appendRecordChunk(
 	used int64,
 	f *controlFrame,
 ) (int64, error) {
-	wireChunk, wireErr := readRecordWireChunk(r, maxBytes-used)
-	if wireErr != nil {
-		return 0, wireErr
+	before := len(f.data)
+	left := maxBytes - used
+
+	var err error
+
+	f.data, err = wire.AppendRecordWire(f.data, r, left)
+	if err != nil {
+		if errors.Is(err, wire.ErrRecord) {
+			written := int64(len(f.data) - before)
+
+			rest, readErr := boundedLine(r, left-written)
+			if readErr != nil {
+				return 0, errors.Join(ErrProtocol, err, readErr)
+			}
+
+			f.data = append(f.data, rest...)
+
+			return int64(len(f.data) - before), nil
+		}
+
+		return 0, errors.Join(ErrProtocol, err)
 	}
 
-	f.data = append(f.data, wireChunk...)
-
-	return int64(len(wireChunk)), nil
+	return int64(len(f.data) - before), nil
 }
 
 func newControlStreamReader(r io.Reader) io.Reader {

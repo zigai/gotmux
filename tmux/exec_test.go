@@ -272,3 +272,45 @@ func TestBufferConcurrentAccounting(t *testing.T) {
 		t.Fatal("aliased bytes")
 	}
 }
+
+func TestPrepareCommandEnvIsIndependent(t *testing.T) {
+	s, err := New(Config{
+		Binary:     "/bin/sh",
+		SocketName: "work",
+		Env:        []string{"TMUX_TMPDIR=" + t.TempDir(), "FOO=bar"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cmd1, err := s.PrepareCommand(
+		t.Context(),
+		command("list-sessions"),
+		Streams{},
+		CommandOptions{},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(cmd1.Env) == 0 {
+		t.Fatal("expected non-empty prepared Env")
+	}
+
+	orig0 := cmd1.Env[0]
+	cmd1.Env[0] = "MUTATED=1"
+
+	cmd2, err := s.PrepareCommand(
+		t.Context(),
+		command("list-sessions"),
+		Streams{},
+		CommandOptions{},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if cmd2.Env[0] != orig0 {
+		t.Fatalf("second PrepareCommand Env[0] = %q, want %q", cmd2.Env[0], orig0)
+	}
+}
