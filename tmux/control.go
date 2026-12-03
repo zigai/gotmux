@@ -1040,7 +1040,13 @@ func (s *Server) openControl(
 }
 
 func (c *Connection) startWorkers(connCtx context.Context, nonce string) {
-	c.work.Go(c.reader)
+	readerDone := make(chan struct{})
+
+	c.work.Go(func() {
+		defer close(readerDone)
+
+		c.reader()
+	})
 	c.work.Go(func() {
 		defer func() {
 			if c.stderr != nil {
@@ -1055,6 +1061,17 @@ func (c *Connection) startWorkers(connCtx context.Context, nonce string) {
 	})
 	c.work.Go(func() {
 		waitErr := c.cmd.Wait()
+		// Let reader finish draining buffered stdout frames (such as startup %error
+		// diagnostics) before closing stdout and stopCh.
+		timer := time.NewTimer(shutdownBudget)
+		select {
+		case <-readerDone:
+		case <-c.stopCh:
+		case <-timer.C:
+		}
+
+		timer.Stop()
+
 		c.stop(errors.Join(ErrClosed, waitErr), false)
 		c.reportExit(waitErr)
 	})

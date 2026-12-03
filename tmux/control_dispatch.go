@@ -116,6 +116,10 @@ func (c *Connection) collectRequest(
 	for {
 		select {
 		case <-c.stopCh:
+			if c.drainCollectFrames(nonce, startup, &result, outLimit, errLimit, &failure) {
+				return result, failure
+			}
+
 			return result, errors.Join(failure, c.closedError())
 		case <-done:
 			failure = errors.Join(failure, context.Canceled)
@@ -129,6 +133,26 @@ func (c *Connection) collectRequest(
 			if c.handleCollectFrame(f, nonce, startup, &result, outLimit, errLimit, &failure) {
 				return result, failure
 			}
+		}
+	}
+}
+
+func (c *Connection) drainCollectFrames(
+	nonce string,
+	startup bool,
+	result *Result,
+	outLimit int64,
+	errLimit int64,
+	failure *error,
+) bool {
+	for {
+		select {
+		case f := <-c.frames:
+			if c.handleCollectFrame(f, nonce, startup, result, outLimit, errLimit, failure) {
+				return true
+			}
+		default:
+			return false
 		}
 	}
 }

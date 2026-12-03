@@ -804,6 +804,31 @@ func TestConnectionClientInfoClonesFlags(t *testing.T) {
 	}
 }
 
+func TestCollectDrainsBufferedStartupErrorAfterStop(t *testing.T) {
+	s := localServer(t)
+
+	for range 32 {
+		_, cancel := context.WithCancelCause(t.Context())
+
+		c := testConnection(s, cancel)
+		c.frames <- controlFrame{
+			id:     frameID{time: 1, number: 1, flags: 0},
+			data:   []byte("can't find session: $0\n"),
+			failed: true,
+		}
+
+		c.stop(ErrClosed, false)
+
+		_, err := c.collect(t.Context(), "TGO-READY:nonce\n", 4096, 4096)
+
+		cancel(nil)
+
+		if !errors.Is(err, ErrNotFound) {
+			t.Fatalf("collect after stop err = %v, want ErrNotFound", err)
+		}
+	}
+}
+
 func encodeNetstringRecord(values []string) string {
 	var b strings.Builder
 
