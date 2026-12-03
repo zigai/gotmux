@@ -58,42 +58,14 @@ func LiteralTimeFormat(s string) string {
 	return strings.ReplaceAll(LiteralFormat(s), "%", "%%")
 }
 
+func (q QuoteWriter) WriteString(s string) (int, error) {
+	return writeQuotedData(q.W, s, io.WriteString)
+}
+
 func (q QuoteWriter) Write(p []byte) (int, error) {
-	start := 0
-
-	for i, b := range p {
-		if isSafeQuoteByte(b) {
-			continue
-		}
-
-		if b == 0 {
-			return i, ErrNULCommandText
-		}
-
-		if start < i {
-			if _, err := q.W.Write(p[start:i]); err != nil {
-				// QuoteWriter implements io.Writer and must propagate underlying writer errors directly
-				//nolint:wrapcheck // Underlying writer errors are propagated.
-				return start, err
-			}
-		}
-
-		if err := writeOctalEscape(q.W, b); err != nil {
-			return i, err
-		}
-
-		start = i + 1
-	}
-
-	if start < len(p) {
-		if _, err := q.W.Write(p[start:]); err != nil {
-			// QuoteWriter implements io.Writer and must propagate underlying writer errors directly
-			//nolint:wrapcheck // Underlying writer errors are propagated.
-			return start, err
-		}
-	}
-
-	return len(p), nil
+	return writeQuotedData(q.W, p, func(w io.Writer, chunk []byte) (int, error) {
+		return w.Write(chunk)
+	})
 }
 
 func WriteQuoted(w io.Writer, s string) error {
@@ -122,12 +94,20 @@ func Quote(s string) (string, error) {
 	return b.String(), e
 }
 
+func (c *Counter) WriteString(s string) (int, error) {
+	return c.add(len(s))
+}
+
 func (c *Counter) Write(b []byte) (int, error) {
+	return c.add(len(b))
+}
+
+func (c *Counter) add(length int) (int, error) {
 	if c.Err != nil {
 		return 0, c.Err
 	}
 
-	n := int64(len(b))
+	n := int64(length)
 	if c.N > c.Limit-n {
 		c.Err = ErrEncodedSizeLimit
 		return 0, c.Err
@@ -135,7 +115,46 @@ func (c *Counter) Write(b []byte) (int, error) {
 
 	c.N += n
 
-	return len(b), nil
+	return length, nil
+}
+
+func writeQuotedData[T ~string | ~[]byte](
+	w io.Writer,
+	data T,
+	emit func(io.Writer, T) (int, error),
+) (int, error) {
+	start := 0
+
+	for i := range len(data) {
+		b := data[i]
+		if isSafeQuoteByte(b) {
+			continue
+		}
+
+		if b == 0 {
+			return i, ErrNULCommandText
+		}
+
+		if start < i {
+			if _, err := emit(w, data[start:i]); err != nil {
+				return start, err
+			}
+		}
+
+		if err := writeOctalEscape(w, b); err != nil {
+			return i, err
+		}
+
+		start = i + 1
+	}
+
+	if start < len(data) {
+		if _, err := emit(w, data[start:]); err != nil {
+			return start, err
+		}
+	}
+
+	return len(data), nil
 }
 
 func isLetter(b byte) bool {

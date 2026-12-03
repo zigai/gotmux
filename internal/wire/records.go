@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
@@ -25,7 +26,10 @@ const (
 	maxByteValue      = 255
 )
 
-var ErrRecord = errors.New("invalid length-prefixed record")
+var (
+	ErrRecord         = errors.New("invalid length-prefixed record")
+	recordPrefixBytes = []byte(RecordPrefix)
+)
 
 // Reader is the byte source consumed by record scanning: bulk reads plus single-byte delimiters.
 type Reader interface {
@@ -104,10 +108,23 @@ func ReadRecord(r Reader, maxBytes int64) ([]byte, []string, error) {
 
 // ReadRecordWire scans and verifies one complete record, returning only its wire bytes.
 func ReadRecordWire(r Reader, maxBytes int64) ([]byte, error) {
+	return AppendRecordWire(nil, r, maxBytes)
+}
+
+// AppendRecordWire scans and verifies one complete record from r, appending its raw wire bytes
+// to dst. When r is a [*bufio.Reader] whose buffer already holds the record, it validates in place
+// with zero intermediate allocations.
+func AppendRecordWire(dst []byte, r Reader, maxBytes int64) ([]byte, error) {
+	if br, ok := r.(*bufio.Reader); ok {
+		if out, handled, err := appendBufferedRecordWire(dst, br, maxBytes); handled {
+			return out, err
+		}
+	}
+
 	reader := recordReader{source: r}
 	_, _, err := scanRecord(&reader, maxBytes, 0)
 
-	return reader.data.Bytes(), err
+	return append(dst, reader.data.Bytes()...), err
 }
 
 // ReadRecordFields scans and verifies one complete record, returning only its decoded fields.
@@ -116,14 +133,58 @@ func ReadRecordFields(r Reader, maxBytes int64) ([]string, error) {
 	return fields, err
 }
 
+// ParseRecordSlice scans one complete record from data, returning its decoded fields
+// and the remaining unconsumed tail.
+func ParseRecordSlice(data []byte) ([]string, []byte, error) {
+	if len(data) < len(RecordPrefix)+minRecordOverhead ||
+		!bytes.HasPrefix(data, recordPrefixBytes) {
+		return nil, nil, ErrRecord
+	}
+
+	count, pos, err := parseDecimalBytes(data, len(RecordPrefix), MaxRecordFields)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	fields := make([]string, 0, int(count))
+
+	var scratch []byte
+
+	for range count {
+		if pos >= len(data) {
+			return nil, nil, ErrRecord
+		}
+
+		var value string
+
+		if data[pos] == quotedFieldStart {
+			value, pos, scratch, err = parseQuotedFieldBytes(data, pos+1, scratch)
+		} else {
+			value, pos, err = parseNetstringFieldBytes(data, pos)
+		}
+
+		if err != nil {
+			return nil, nil, err
+		}
+
+		fields = append(fields, value)
+	}
+
+	if pos >= len(data) || data[pos] != '\n' {
+		return nil, nil, ErrRecord
+	}
+
+	return fields, data[pos+1:], nil
+}
+
 func ParseRecords(data []byte, fieldCount int) ([][]string, error) {
 	out := make([][]string, 0)
 
-	r := bytes.NewReader(data)
-	for r.Len() > 0 {
-		fields, e := ReadRecordFields(r, int64(r.Len()))
-		if e != nil {
-			return nil, e
+	rest := data
+	for len(rest) > 0 {
+		fields, tail, err := ParseRecordSlice(rest)
+		if err != nil {
+			return nil, err
 		}
 
 		if len(fields) != fieldCount {
@@ -131,6 +192,7 @@ func ParseRecords(data []byte, fieldCount int) ([][]string, error) {
 		}
 
 		out = append(out, fields)
+		rest = tail
 	}
 
 	return out, nil
@@ -165,6 +227,309 @@ func DecodeOctal(data []byte, maxBytes int64) ([]byte, error) {
 	}
 
 	return out, nil
+}
+
+func appendBufferedRecordWire(
+	dst []byte,
+	br *bufio.Reader,
+	maxBytes int64,
+) ([]byte, bool, error) {
+	n := br.Buffered()
+	if n <= 0 {
+		return dst, false, nil
+	}
+
+	peeked, peekErr := br.Peek(n)
+	if peekErr != nil {
+		return dst, false, nil //nolint:nilerr // fall back to streaming scanner when peek fails
+	}
+
+	consumed, complete, valErr := validateRecordBytes(peeked, maxBytes)
+	if valErr != nil {
+		if consumed > 0 {
+			dst = append(dst, peeked[:consumed]...)
+			_, _ = br.Discard(consumed)
+		}
+
+		return dst, true, valErr
+	}
+
+	if !complete {
+		return dst, false, nil
+	}
+
+	dst = append(dst, peeked[:consumed]...)
+	_, _ = br.Discard(consumed)
+
+	return dst, true, nil
+}
+
+func validateRecordBytes(data []byte, maxBytes int64) (int, bool, error) {
+	if maxBytes < int64(len(RecordPrefix)+minRecordOverhead) {
+		return 0, false, ErrRecord
+	}
+
+	if len(data) < len(RecordPrefix) {
+		return 0, false, nil
+	}
+
+	if !bytes.HasPrefix(data, recordPrefixBytes) {
+		return len(RecordPrefix), false, ErrRecord
+	}
+
+	count, pos, complete, err := scanDecimalWire(data, len(RecordPrefix), MaxRecordFields)
+	if err != nil || !complete {
+		return pos, false, err
+	}
+
+	pos, complete, err = scanWireFields(data, pos, count, maxBytes)
+	if err != nil || !complete {
+		return pos, false, err
+	}
+
+	return checkWireTerminator(data, pos, maxBytes)
+}
+
+func scanWireFields(data []byte, pos int, count int64, maxBytes int64) (int, bool, error) {
+	for range count {
+		if int64(pos) >= maxBytes {
+			return pos, false, ErrRecord
+		}
+
+		if pos >= len(data) {
+			return 0, false, nil
+		}
+
+		var (
+			complete bool
+			err      error
+		)
+
+		if data[pos] == quotedFieldStart {
+			pos, complete, err = scanQuotedWire(data, pos+1, maxBytes)
+		} else {
+			pos, complete, err = scanNetstringWire(data, pos, maxBytes)
+		}
+
+		if err != nil || !complete {
+			return pos, false, err
+		}
+	}
+
+	return pos, true, nil
+}
+
+func checkWireTerminator(data []byte, pos int, maxBytes int64) (int, bool, error) {
+	if int64(pos) >= maxBytes {
+		return pos, false, ErrRecord
+	}
+
+	if pos >= len(data) {
+		return 0, false, nil
+	}
+
+	if data[pos] != '\n' {
+		return pos + 1, false, ErrRecord
+	}
+
+	return pos + 1, true, nil
+}
+
+func scanDecimalWire(data []byte, start int, maxVal int64) (int64, int, bool, error) {
+	var (
+		value int64
+		count int64
+		zero  bool
+	)
+
+	for pos := start; pos < len(data); pos++ {
+		ch := data[pos]
+		count++
+
+		if ch == ':' {
+			if count == 1 {
+				return 0, pos + 1, false, ErrRecord
+			}
+
+			return value, pos + 1, true, nil
+		}
+
+		if isInvalidDecimalChar(ch, count, zero) {
+			return 0, pos + 1, false, ErrRecord
+		}
+
+		if count == 1 {
+			zero = ch == '0'
+		}
+
+		digit := int64(ch - '0')
+		if value > (maxVal-digit)/10 || maxVal < digit {
+			return 0, pos + 1, false, ErrRecord
+		}
+
+		value = value*10 + digit //nolint:mnd // base 10 conversion
+	}
+
+	return 0, 0, false, nil
+}
+
+func scanNetstringWire(data []byte, start int, maxBytes int64) (int, bool, error) {
+	left := maxBytes - int64(start)
+
+	size, pos, complete, err := scanDecimalWire(data, start, left)
+	if err != nil || !complete {
+		return pos, false, err
+	}
+
+	used := int64(pos - start)
+	if size > left-used-1 {
+		return pos, false, ErrRecord
+	}
+
+	if size >= int64(len(data)-pos) {
+		return 0, false, nil
+	}
+
+	end := pos + int(size)
+	if data[end] != ',' {
+		return end + 1, false, ErrRecord
+	}
+
+	return end + 1, true, nil
+}
+
+func scanQuotedWire(data []byte, start int, maxBytes int64) (int, bool, error) {
+	pos := start
+	for pos < len(data) {
+		if int64(pos) >= maxBytes {
+			return pos, false, ErrRecord
+		}
+
+		ch := data[pos]
+		if ch == quotedFieldEnd {
+			return pos + 1, true, nil
+		}
+
+		if ch == quotedFieldEscape {
+			pos++
+			if int64(pos) >= maxBytes {
+				return pos, false, ErrRecord
+			}
+
+			if pos >= len(data) {
+				return 0, false, nil
+			}
+		}
+
+		pos++
+	}
+
+	return 0, false, nil
+}
+
+func parseDecimalBytes(data []byte, start int, maxVal int64) (int64, int, error) {
+	var (
+		value int64
+		count int64
+		zero  bool
+	)
+
+	for pos := start; pos < len(data); pos++ {
+		ch := data[pos]
+		count++
+
+		if ch == ':' {
+			if count == 1 {
+				return 0, pos, ErrRecord
+			}
+
+			return value, pos + 1, nil
+		}
+
+		if isInvalidDecimalChar(ch, count, zero) {
+			return 0, pos, ErrRecord
+		}
+
+		if count == 1 {
+			zero = ch == '0'
+		}
+
+		digit := int64(ch - '0')
+		if value > (maxVal-digit)/10 || maxVal < digit {
+			return 0, pos, ErrRecord
+		}
+
+		value = value*10 + digit //nolint:mnd // base 10 conversion
+	}
+
+	return 0, len(data), ErrRecord
+}
+
+func parseNetstringFieldBytes(data []byte, start int) (string, int, error) {
+	left := int64(len(data) - start)
+
+	size, pos, err := parseDecimalBytes(data, start, left)
+	if err != nil {
+		return "", pos, err
+	}
+
+	remaining := int64(len(data) - pos)
+	if size > remaining-1 {
+		return "", pos, ErrRecord
+	}
+
+	end := pos + int(size)
+	if data[end] != ',' {
+		return "", end, ErrRecord
+	}
+
+	return string(data[pos:end]), end + 1, nil
+}
+
+func parseQuotedFieldBytes(
+	data []byte,
+	start int,
+	scratch []byte,
+) (string, int, []byte, error) {
+	pos := start
+	hasEscape := false
+
+	for pos < len(data) {
+		ch := data[pos]
+		if ch == quotedFieldEnd {
+			if !hasEscape {
+				return string(data[start:pos]), pos + 1, scratch, nil
+			}
+
+			return string(scratch), pos + 1, scratch, nil
+		}
+
+		if ch == quotedFieldEscape {
+			if !hasEscape {
+				hasEscape = true
+
+				scratch = append(scratch[:0], data[start:pos]...)
+			}
+
+			pos++
+			if pos >= len(data) {
+				return "", pos, scratch, ErrRecord
+			}
+
+			scratch = append(scratch, data[pos])
+			pos++
+
+			continue
+		}
+
+		if hasEscape {
+			scratch = append(scratch, ch)
+		}
+
+		pos++
+	}
+
+	return "", pos, scratch, ErrRecord
 }
 
 func nestedExpression(expr string) string {
