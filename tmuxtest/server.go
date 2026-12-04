@@ -11,15 +11,18 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/zigai/gotmux/internal/sweep"
 	"github.com/zigai/gotmux/tmux"
 )
 
 const (
 	cleanupTimeout   = 5 * time.Second
+	forceTimeout     = 2 * time.Second
 	exitPollInterval = 10 * time.Millisecond
 	startupTimeout   = 10 * time.Second
 	defaultWidth     = 100
@@ -43,6 +46,8 @@ const (
 //   - TMUX_INTEGRATION_REQUIRED: if "1", missing tmux executable fails the test instead of skipping.
 //
 // Startup, compatibility, and cleanup failures are always treated as hard failures, never skipped.
+// When graceful cleanup fails, the fixture's daemons and pane programs are killed with SIGKILL and
+// the fixture directory is still removed.
 func NewServer(tb testing.TB) *tmux.Server {
 	tb.Helper()
 
@@ -62,12 +67,13 @@ func NewServer(tb testing.TB) *tmux.Server {
 
 	dir := fixtureDirectory(tb)
 
-	var server *tmux.Server
+	var (
+		server  *tmux.Server
+		startup tmux.ServerIdentity
+	)
 
 	tb.Cleanup(func() {
-		if !cleanupDaemon(tb, server, dir) {
-			return
-		}
+		cleanupDaemon(tb, server, startup, dir)
 
 		if err := os.RemoveAll(dir); err != nil {
 			tb.Errorf("remove fixture directory %s: %v", dir, err)
@@ -119,32 +125,67 @@ func NewServer(tb testing.TB) *tmux.Server {
 		tb.Fatal("startup returned a handle without provenance")
 	}
 
+	startup = session.ServerIdentity()
+
 	return server
 }
 
-func cleanupDaemon(tb testing.TB, server *tmux.Server, dir string) bool {
+func cleanupDaemon(tb testing.TB, server *tmux.Server, startup tmux.ServerIdentity, dir string) {
 	tb.Helper()
 
 	if server == nil {
-		return true
+		return
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
 
-	var panes []tmux.PaneInfo
+	daemons, panes, stopped := stopDaemons(ctx, tb, server, dir)
+	if startup.PID > 0 {
+		daemons = append(daemons, startup.PID)
+	}
+
+	if stopped {
+		// Pane programs outlive the server for a moment and may still write into HOME, which is
+		// the fixture directory, such as bash saving its history on SIGHUP.
+		waitForPanePrograms(ctx, tb, panes, dir)
+	}
+
+	groups := paneGroups(panes)
+	if stopped && !slices.ContainsFunc(daemons, alive) &&
+		!slices.ContainsFunc(groups, groupAlive) {
+		return
+	}
+
+	forceKill(tb, dir, groups)
+}
+
+func stopDaemons(
+	ctx context.Context,
+	tb testing.TB,
+	server *tmux.Server,
+	dir string,
+) ([]int, []tmux.PaneInfo, bool) {
+	tb.Helper()
+
+	var (
+		daemons []int
+		panes   []tmux.PaneInfo
+	)
 
 	for {
 		info, err := server.Probe(ctx)
 		if errors.Is(err, tmux.ErrNoServer) {
-			break
+			return daemons, panes, true
 		}
 
 		if err != nil {
 			tb.Errorf("fixture cleanup could not verify daemon at %s: %v", dir, err)
 
-			return false
+			return daemons, panes, false
 		}
+
+		daemons = append(daemons, info.Identity.PID)
 
 		live, err := livePanes(ctx, server)
 		if err != nil && !errors.Is(err, tmux.ErrNoServer) &&
@@ -162,21 +203,28 @@ func cleanupDaemon(tb testing.TB, server *tmux.Server, dir string) bool {
 		if err != nil {
 			tb.Errorf("fixture cleanup failed at %s: %v", dir, err)
 
-			return false
+			return daemons, panes, false
 		}
 
 		if err := waitForExit(ctx, info.Identity.PID); err != nil {
 			tb.Errorf("fixture daemon outlived cleanup at %s: %v", dir, err)
 
-			return false
+			return daemons, panes, false
 		}
 	}
+}
 
-	// Pane programs outlive the server for a moment and may still write into HOME, which is
-	// the fixture directory, such as bash saving its history on SIGHUP.
-	waitForPanePrograms(ctx, tb, panes, dir)
+func forceKill(tb testing.TB, dir string, groups []int) {
+	tb.Helper()
 
-	return true
+	killed, err := sweep.Kill(dir, groups, forceTimeout)
+	if len(killed) > 0 {
+		tb.Errorf("fixture cleanup killed leaked processes %v at %s", killed, dir)
+	}
+
+	if err != nil {
+		tb.Errorf("fixture cleanup could not kill leaked processes at %s: %v", dir, err)
+	}
 }
 
 func livePanes(ctx context.Context, server *tmux.Server) ([]tmux.PaneInfo, error) {
@@ -210,6 +258,28 @@ func waitForPanePrograms(ctx context.Context, tb testing.TB, panes []tmux.PaneIn
 			tb.Errorf("fixture pane process %d outlived cleanup at %s: %v", pane.PID, dir, err)
 		}
 	}
+}
+
+func paneGroups(panes []tmux.PaneInfo) []int {
+	groups := make([]int, 0, len(panes))
+
+	for _, pane := range panes {
+		// tmux starts every pane program as the leader of a new session, so its process group
+		// ID equals its PID and also covers the children it started.
+		if pane.PID > 0 {
+			groups = append(groups, pane.PID)
+		}
+	}
+
+	return groups
+}
+
+func alive(pid int) bool {
+	return !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
+}
+
+func groupAlive(group int) bool {
+	return alive(-group)
 }
 
 func waitForExit(ctx context.Context, pid int) error {

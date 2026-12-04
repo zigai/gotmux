@@ -4,6 +4,7 @@ package tmuxtest_test
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -171,4 +172,159 @@ func TestCleanupHandlesServerWithoutSessions(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+}
+
+// cleanupRecorder runs fixture cleanup on demand and records the errors it reports, so a test
+// can drive cleanup through failure paths without failing itself.
+type cleanupRecorder struct {
+	testing.TB
+
+	cleanups []func()
+	errors   []string
+}
+
+func newCleanupRecorder(t *testing.T) *cleanupRecorder {
+	t.Helper()
+
+	recorder := &cleanupRecorder{TB: t, cleanups: nil, errors: nil}
+	t.Cleanup(recorder.runCleanups)
+
+	return recorder
+}
+
+func (r *cleanupRecorder) Cleanup(cleanup func()) {
+	r.cleanups = append(r.cleanups, cleanup)
+}
+
+func (r *cleanupRecorder) Errorf(format string, args ...any) {
+	r.errors = append(r.errors, fmt.Sprintf(format, args...))
+}
+
+func (r *cleanupRecorder) runCleanups() {
+	for len(r.cleanups) > 0 {
+		last := len(r.cleanups) - 1
+		cleanup := r.cleanups[last]
+		r.cleanups = r.cleanups[:last]
+
+		cleanup()
+	}
+}
+
+func (r *cleanupRecorder) requireError(t *testing.T, substring string) {
+	t.Helper()
+
+	for _, message := range r.errors {
+		if strings.Contains(message, substring) {
+			return
+		}
+	}
+
+	t.Fatalf("cleanup errors %q do not mention %q", r.errors, substring)
+}
+
+func fixturePIDs(t *testing.T, server *tmux.Server) (int, int) {
+	t.Helper()
+
+	info, err := server.Probe(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	panes, err := server.Panes(t.Context())
+	if err != nil || len(panes) == 0 {
+		t.Fatalf("panes = %v, %v", panes, err)
+	}
+
+	return info.Identity.PID, panes[len(panes)-1].PID
+}
+
+func requireGone(t *testing.T, pid int) {
+	t.Helper()
+
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		err := syscall.Kill(pid, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			return
+		}
+
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			t.Fatalf("process %d outlived fixture cleanup: %v", pid, err)
+		}
+	}
+}
+
+func requireRemoved(t *testing.T, server *tmux.Server) {
+	t.Helper()
+
+	dir := filepath.Dir(server.Endpoint().SocketPath)
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("fixture directory %s survived cleanup: %v", dir, err)
+	}
+}
+
+func TestCleanupKillsPaneIgnoringHangup(t *testing.T) {
+	recorder := newCleanupRecorder(t)
+	server := tmuxtest.NewServer(recorder)
+
+	if _, err := server.NewSession(t.Context(), tmux.NewSessionOptions{
+		Name: "stubborn",
+		Program: tmux.Exec(
+			"/bin/sh",
+			"-c",
+			`trap '' HUP TERM; while :; do sleep 0.05; done`,
+		),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	daemon, pane := fixturePIDs(t, server)
+
+	recorder.runCleanups()
+
+	recorder.requireError(t, fmt.Sprintf("pane process %d outlived cleanup", pane))
+	requireGone(t, daemon)
+	requireGone(t, pane)
+
+	if err := syscall.Kill(-pane, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("pane process group %d outlived fixture cleanup: %v", pane, err)
+	}
+
+	requireRemoved(t, server)
+}
+
+func TestCleanupKillsDaemonUnreachableAtSocket(t *testing.T) {
+	recorder := newCleanupRecorder(t)
+	server := tmuxtest.NewServer(recorder)
+	daemon, pane := fixturePIDs(t, server)
+
+	socket := server.Endpoint().SocketPath
+	if err := os.Rename(socket, socket+".moved"); err != nil {
+		t.Fatal(err)
+	}
+
+	recorder.runCleanups()
+
+	recorder.requireError(t, "killed leaked processes")
+	requireGone(t, daemon)
+	requireGone(t, pane)
+	requireRemoved(t, server)
+}
+
+func TestCleanupKillsUnresponsiveDaemon(t *testing.T) {
+	recorder := newCleanupRecorder(t)
+	server := tmuxtest.NewServer(recorder)
+	daemon, pane := fixturePIDs(t, server)
+
+	if err := syscall.Kill(daemon, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+
+	recorder.runCleanups()
+
+	recorder.requireError(t, "could not verify daemon")
+	recorder.requireError(t, "killed leaked processes")
+	requireGone(t, daemon)
+	requireGone(t, pane)
+	requireRemoved(t, server)
 }

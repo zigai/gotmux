@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zigai/gotmux/internal/sweep"
 	"github.com/zigai/gotmux/tmux"
 	"github.com/zigai/gotmux/tmuxtest"
 )
@@ -152,8 +153,21 @@ func shortTempDir(t *testing.T) string {
 		t.Fatal(err)
 	}
 
+	// Tests in this package start ad-hoc daemons with sockets here, and their own cleanup can
+	// miss one, such as after a startup that failed midway.
 	t.Cleanup(func() {
-		_ = os.RemoveAll(dir)
+		killed, err := sweep.Kill(dir, nil, 5*time.Second)
+		if len(killed) > 0 {
+			t.Logf("killed leftover processes %v using %s", killed, dir)
+		}
+
+		if err != nil {
+			t.Errorf("kill leftover processes using %s: %v", dir, err)
+		}
+
+		if err := os.RemoveAll(dir); err != nil {
+			t.Errorf("remove %s: %v", dir, err)
+		}
 	})
 
 	return dir
