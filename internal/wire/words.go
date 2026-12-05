@@ -13,7 +13,27 @@ var ErrCommandText = errors.New("unsupported or malformed tmux command text")
 // closed; callers retain original payloads when semantic decoding is impossible.
 func ParseWords(text string) ([]string, error) {
 	words := []string{}
+	rest := text
 
+	for {
+		word, next, ok, err := NextWord(rest)
+		if err != nil {
+			return nil, err
+		}
+
+		if !ok {
+			return words, nil
+		}
+
+		words = append(words, word)
+		rest = next
+	}
+}
+
+// NextWord decodes the next serialized tmux argument from text without evaluating
+// variables, formats, shells, brace groups, or commands. It returns the decoded word,
+// the unparsed remainder of text, and ok=false when no more words remain.
+func NextWord(text string) (string, string, bool, error) {
 	var b strings.Builder
 
 	quote := byte(0)
@@ -24,7 +44,9 @@ func ParseWords(text string) ([]string, error) {
 	for i := 0; i < len(text); i++ {
 		c := text[i]
 		if quote == 0 && isSpace(c) {
-			flushWord(&words, &b, &started)
+			if started {
+				return b.String(), text[i:], true, nil
+			}
 
 			fresh = true
 
@@ -32,50 +54,32 @@ func ParseWords(text string) ([]string, error) {
 		}
 
 		if isWordComment(c, quote, started) {
-			break
+			return "", "", false, nil
 		}
 
 		if quote == 0 && isWordSeparator(c) {
-			return nil, ErrCommandText
+			return "", "", false, ErrCommandText
 		}
 
-		if nextQuote, changed := toggleQuote(c, quote); changed {
-			quote = nextQuote
-			started = true
-			fresh = true
-
-			continue
+		next, nextQuote, nextFresh, err := scanWordByte(&b, text, i, quote, fresh, &started)
+		if err != nil {
+			return "", "", false, err
 		}
 
-		if canEscape(c, quote) {
-			next, err := handleEscape(&b, text, i, &started)
-			if err != nil {
-				return nil, err
-			}
-
-			i = next
-			fresh = false
-
-			continue
-		}
-
-		if refusedWordByte(text, i, quote, fresh) {
-			return nil, ErrCommandText
-		}
-
-		b.WriteByte(c)
-
-		started = true
-		fresh = false
+		i = next
+		quote = nextQuote
+		fresh = nextFresh
 	}
 
 	if quote != 0 {
-		return nil, ErrCommandText
+		return "", "", false, ErrCommandText
 	}
 
-	flushWord(&words, &b, &started)
+	if !started {
+		return "", "", false, nil
+	}
 
-	return words, nil
+	return b.String(), "", true, nil
 }
 
 func SplitSequence(text string) ([]string, error) {
@@ -218,13 +222,40 @@ func isSpace(c byte) bool {
 	return c == ' ' || c == '\t'
 }
 
-func flushWord(words *[]string, b *strings.Builder, started *bool) {
-	if *started {
-		*words = append(*words, b.String())
-		b.Reset()
+func scanWordByte(
+	b *strings.Builder,
+	text string,
+	i int,
+	quote byte,
+	fresh bool,
+	started *bool,
+) (int, byte, bool, error) {
+	c := text[i]
 
-		*started = false
+	if nextQuote, changed := toggleQuote(c, quote); changed {
+		*started = true
+
+		return i, nextQuote, true, nil
 	}
+
+	if canEscape(c, quote) {
+		next, err := handleEscape(b, text, i, started)
+		if err != nil {
+			return 0, 0, false, err
+		}
+
+		return next, quote, false, nil
+	}
+
+	if refusedWordByte(text, i, quote, fresh) {
+		return 0, 0, false, ErrCommandText
+	}
+
+	b.WriteByte(c)
+
+	*started = true
+
+	return i, quote, false, nil
 }
 
 func canEscape(c byte, quote byte) bool {

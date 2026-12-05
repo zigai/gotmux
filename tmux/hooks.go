@@ -867,105 +867,123 @@ func parseBinding(raw string, table KeyTable) BindingInfo {
 		Payload: CommandPayload{raw: raw, sequence: CommandSequence{commands: nil}, parsed: false},
 	}
 
-	parts, err := wire.SplitBindingSequence(raw)
-	if err != nil || len(parts) == 0 {
-		return b
-	}
-
-	words, err := wire.ParseWords(parts[0])
-	if err != nil || len(words) < 5 || words[0] != "bind-key" {
-		return b
-	}
-
-	i, ok := parseBindingFlags(words, &b)
-	if !ok || i+1 >= len(words) {
-		return b
-	}
-
-	b.Key = Key(words[i])
-	i++
-
-	if b.Table == "" {
-		b.Table = KeyTablePrefix
-	}
-
-	if !b.Table.Valid() || !b.Key.Valid() {
-		return b
-	}
-
-	commands, ok := parseBindingCommands(parts, words, i)
+	headerTable, key, repeat, commandRaw, ok := parseBindingHeader(raw, table)
 	if !ok {
 		return b
 	}
 
-	b.Parsed = true
-	b.Payload = CommandPayload{
-		raw:      raw,
-		sequence: CommandSequence{commands: commands},
-		parsed:   true,
-	}
+	b.Table = headerTable
+	b.Key = key
+	b.Repeat = repeat
+	b.Payload = parseBindingPayload(commandRaw)
+	b.Parsed = b.Payload.parsed
 
 	return b
 }
 
-func parseBindingCommands(parts []string, words []string, i int) ([]Command, bool) {
-	first, err := NewCommand(words[i], words[i+1:]...)
-	if err != nil {
-		return nil, false
+func parseBindingHeader(raw string, defaultTable KeyTable) (KeyTable, Key, bool, string, bool) {
+	cmd, rest, ok := nextBindingWord(raw)
+	if !ok || cmd != "bind-key" {
+		return "", "", false, "", false
 	}
 
-	return parseBindingParts(parts[1:], first)
+	table := defaultTable
+	repeat := false
+
+	key, rest, ok := parseBindingHeaderFlags(rest, &table, &repeat)
+	if !ok {
+		return "", "", false, "", false
+	}
+
+	if table == "" {
+		table = KeyTablePrefix
+	}
+
+	commandRaw := strings.TrimLeft(rest, " \t")
+	if commandRaw == "" || !table.Valid() || !key.Valid() {
+		return "", "", false, "", false
+	}
+
+	return table, key, repeat, commandRaw, true
 }
 
-func parseBindingFlags(words []string, b *BindingInfo) (int, bool) {
-	i := 1
-	for i < len(words) {
-		switch words[i] {
+func parseBindingHeaderFlags(rest string, table *KeyTable, repeat *bool) (Key, string, bool) {
+	for {
+		word, next, ok := nextBindingWord(rest)
+		if !ok {
+			return "", "", false
+		}
+
+		rest = next
+
+		switch word {
 		case "-r":
-			b.Repeat = true
-			i++
+			*repeat = true
 		case "-n":
-			b.Table = "root"
-			i++
+			*table = "root"
 		case "-T":
-			if i+1 >= len(words) {
-				return 0, false
+			value, after, hasValue := nextBindingWord(rest)
+			if !hasValue {
+				return "", "", false
 			}
 
-			b.Table = KeyTable(words[i+1])
-			i += 2
+			*table = KeyTable(value)
+			rest = after
 		case "-N":
-			if i+1 >= len(words) {
-				return 0, false
+			_, after, hasValue := nextBindingWord(rest)
+			if !hasValue {
+				return "", "", false
 			}
 
-			i += 2 // note remains in Raw
+			rest = after
 		case "--":
-			return i + 1, true
+			value, after, hasValue := nextBindingWord(rest)
+			if !hasValue {
+				return "", "", false
+			}
+
+			return Key(value), after, true
 		default:
-			return i, true
+			return Key(word), rest, true
 		}
 	}
-
-	return i, true
 }
 
-func parseBindingParts(parts []string, first Command) ([]Command, bool) {
-	commands := []Command{first}
+func nextBindingWord(rest string) (string, string, bool) {
+	word, next, ok, err := wire.NextWord(rest)
+	if err != nil || !ok {
+		return "", "", false
+	}
+
+	return word, next, true
+}
+
+func parseBindingPayload(raw string) CommandPayload {
+	out := CommandPayload{raw: raw, sequence: CommandSequence{commands: nil}, parsed: false}
+
+	parts, err := wire.SplitBindingSequence(raw)
+	if err != nil || len(parts) == 0 {
+		return out
+	}
+
+	commands := make([]Command, 0, len(parts))
 
 	for _, part := range parts {
-		w, err := wire.ParseWords(part)
-		if err != nil || len(w) == 0 {
-			return nil, false
+		words, err := wire.ParseWords(part)
+		if err != nil || len(words) == 0 {
+			return out
 		}
 
-		c, err := NewCommand(w[0], w[1:]...)
+		c, err := NewCommand(words[0], words[1:]...)
 		if err != nil {
-			return nil, false
+			return out
 		}
 
 		commands = append(commands, c)
 	}
 
-	return commands, true
+	out.sequence = CommandSequence{commands: commands}
+	out.parsed = true
+
+	return out
 }

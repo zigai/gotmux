@@ -168,6 +168,23 @@ func TestParseWordsEscapesAndComments(t *testing.T) {
 	}
 }
 
+func TestNextWordStopsBeforeUnparsedTail(t *testing.T) {
+	word, rest, ok, err := NextWord(`  \;   command-prompt { rename-window "%%" }`)
+	if err != nil || !ok || word != ";" || rest != `   command-prompt { rename-window "%%" }` {
+		t.Fatalf("NextWord = (%q, %q, %v, %v)", word, rest, ok, err)
+	}
+
+	word, rest, ok, err = NextWord("  # comment only")
+	if err != nil || ok || word != "" || rest != "" {
+		t.Fatalf("NextWord(comment) = (%q, %q, %v, %v)", word, rest, ok, err)
+	}
+
+	word, rest, ok, err = NextWord("\\\n  next")
+	if err != nil || !ok || word != "next" || rest != "" {
+		t.Fatalf("NextWord(line continuation) = (%q, %q, %v, %v)", word, rest, ok, err)
+	}
+}
+
 // A "$" not followed by a name, such as the session ID "$0" in hooks, stays literal.
 func TestParseWordsRefusesSyntaxTmuxEvaluates(t *testing.T) {
 	for _, input := range []string{

@@ -687,6 +687,7 @@ func isMouseKey(s string) bool {
 
 	switch strings.ToLower(rest) {
 	case "pane", "border", "status", "statusleft", "statusright", "statusdefault",
+		"sidestatus", "sidestatusleft", "sidestatusright", "sidestatusdefault", "sidestatusborder",
 		"scrollbarslider", "scrollbarup", "scrollbardown", "empty":
 		return true
 	}

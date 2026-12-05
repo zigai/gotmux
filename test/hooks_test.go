@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -783,5 +784,83 @@ func bindKeys(
 		if err := server.Bind(ctx, table, key, commands, tmux.BindOptions{}); err != nil {
 			t.Fatalf("failed to bind %s in %s: %v", key, table, err)
 		}
+	}
+}
+
+func TestIntegrationFindBindingsPreservesBraceBlockBindings(t *testing.T) {
+	server, _, ctx := apiFixture(t)
+
+	all, err := server.FindBindings(ctx, tmux.BindingsOptions{})
+	if err != nil {
+		t.Fatalf("FindBindings(all) failed: %v", err)
+	}
+
+	sub, err := server.ViaSubprocess()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rawResult, err := sub.Run(ctx, testCommand(t, "list-keys"))
+	if err != nil {
+		t.Fatalf("raw list-keys failed: %v", err)
+	}
+
+	var rawCount int
+
+	for line := range strings.SplitSeq(strings.TrimSuffix(string(rawResult.Stdout), "\n"), "\n") {
+		if strings.HasPrefix(line, "bind-key ") {
+			rawCount++
+		}
+	}
+
+	if rawCount > 0 && len(all) != rawCount {
+		t.Fatalf("FindBindings returned %d bindings, raw list-keys had %d", len(all), rawCount)
+	}
+
+	prefixBindings, err := server.Bindings(ctx, tmux.KeyTablePrefix)
+	if err != nil {
+		t.Fatalf("Bindings(prefix) failed: %v", err)
+	}
+
+	byKey := make(map[tmux.Key]tmux.BindingInfo, len(prefixBindings))
+	for _, b := range prefixBindings {
+		byKey[b.Key] = b
+	}
+
+	for _, key := range []tmux.Key{"$", "'", ",", ".", "/", "<", ">"} {
+		b, ok := byKey[key]
+		if !ok {
+			t.Fatalf("prefix binding %q missing from Bindings(prefix)", key)
+		}
+
+		if b.Table != tmux.KeyTablePrefix || b.Raw() == "" {
+			t.Fatalf("prefix binding %q has incomplete metadata: %+v", key, b)
+		}
+
+		if b.Parsed {
+			t.Fatalf("brace-block binding %q unexpectedly marked Parsed: %+v", key, b)
+		}
+
+		if b.Payload.Raw() == "" {
+			t.Fatalf("brace-block binding %q has empty Payload.Raw()", key)
+		}
+	}
+
+	semi, ok := byKey[";"]
+	if !ok {
+		t.Fatal("prefix binding ';' missing from Bindings(prefix)")
+	}
+
+	if !semi.Parsed {
+		t.Fatalf("prefix binding ';' should parse: raw=%q", semi.Raw())
+	}
+
+	comma, err := server.FindBindings(ctx, tmux.BindingsOptions{
+		Table:     tmux.KeyTablePrefix,
+		Key:       ",",
+		NotesOnly: true,
+	})
+	if err != nil || len(comma) != 1 || comma[0].Key != "," || comma[0].Parsed {
+		t.Fatalf("FindBindings(prefix, ',', NotesOnly) = %+v, %v", comma, err)
 	}
 }
