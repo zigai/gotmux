@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -326,5 +327,53 @@ func TestCleanupKillsUnresponsiveDaemon(t *testing.T) {
 	recorder.requireError(t, "killed leaked processes")
 	requireGone(t, daemon)
 	requireGone(t, pane)
+	requireRemoved(t, server)
+}
+
+func TestCleanupKillsDetachedPaneGrandchild(t *testing.T) {
+	recorder := newCleanupRecorder(t)
+	server := tmuxtest.NewServer(recorder)
+
+	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
+	script := fmt.Sprintf(
+		`setsid /bin/sh -c 'echo $$ > %q; exec sleep 60' >/dev/null 2>&1 </dev/null & exec sleep 60`,
+		pidFile,
+	)
+
+	if _, err := server.NewSession(t.Context(), tmux.NewSessionOptions{
+		Name:    "detached",
+		Program: tmux.Shell(script),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var grandchild int
+
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		data, err := os.ReadFile(pidFile)
+		if err == nil {
+			if pid, parseErr := strconv.Atoi(
+				strings.TrimSpace(string(data)),
+			); parseErr == nil &&
+				pid > 0 {
+				grandchild = pid
+
+				break
+			}
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatal("detached grandchild did not record its PID")
+		}
+	}
+
+	t.Cleanup(func() {
+		_ = syscall.Kill(grandchild, syscall.SIGKILL)
+	})
+
+	recorder.runCleanups()
+
+	recorder.requireError(t, "killed leaked processes")
+	requireGone(t, grandchild)
 	requireRemoved(t, server)
 }

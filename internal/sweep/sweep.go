@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -16,10 +17,10 @@ import (
 
 const pollInterval = 50 * time.Millisecond
 
-// Kill sends SIGKILL to processes whose command line references a path inside dir and to every
-// process group in groups, repeating until they exit or timeout passes. It returns the PIDs
-// matched by command line, and omits a context because it runs during test cleanup after caller
-// contexts have ended.
+// Kill sends SIGKILL to processes whose command line, environment, or working directory references
+// dir and to every process group in groups, repeating until they exit or timeout passes. It returns
+// the PIDs matched by directory scan, and omits a context because it runs during test cleanup after
+// caller contexts have ended.
 //
 // contextcheck reads this directive from the declaration, which nolintlint cannot see.
 //
@@ -28,7 +29,9 @@ func Kill(dir string, groups []int, timeout time.Duration) ([]int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	prefix := filepath.Clean(dir) + string(filepath.Separator)
+	cleanDir := filepath.Clean(dir)
+	prefix := cleanDir + string(filepath.Separator)
+	scanDir := dir != "" && cleanDir != string(filepath.Separator)
 	seen := make(map[int]bool)
 
 	var matched []int
@@ -37,9 +40,16 @@ func Kill(dir string, groups []int, timeout time.Duration) ([]int, error) {
 	defer ticker.Stop()
 
 	for {
-		pids, err := referencing(ctx, prefix)
-		if err != nil {
-			return matched, err
+		var (
+			pids []int
+			err  error
+		)
+
+		if scanDir {
+			pids, err = referencing(ctx, cleanDir, prefix)
+			if err != nil {
+				return matched, err
+			}
 		}
 
 		for _, pid := range pids {
@@ -106,20 +116,50 @@ func signal(pids []int, groups []int) (int, error) {
 	return live, nil
 }
 
-func referencing(ctx context.Context, prefix string) ([]int, error) {
-	// Zombies drop their arguments, so a killed process stops matching once it has exited.
-	out, err := exec.CommandContext(ctx, "ps", "-ww", "-A", "-o", "pid=", "-o", "args=").Output()
+func referencingPS(ctx context.Context, cleanDir string, prefix string) ([]int, error) {
+	out, ok, err := runPS(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("list processes: %w", err)
+		return nil, err
 	}
 
-	self := os.Getpid()
+	if !ok {
+		return nil, nil
+	}
 
+	return parsePSOutput(out, os.Getpid(), cleanDir, prefix)
+}
+
+func runPS(ctx context.Context) ([]byte, bool, error) {
+	candidates := [][]string{
+		{"-ww", "-A", "-o", "pid=", "-o", "args="},
+	}
+	if runtime.GOOS == "darwin" {
+		candidates = append([][]string{
+			{"-ww", "-A", "-E", "-o", "pid=", "-o", "args="},
+		}, candidates...)
+	}
+
+	for _, args := range candidates {
+		// Zombies drop their arguments, so a killed process stops matching once it has exited.
+		out, err := exec.CommandContext(ctx, "ps", args...).Output()
+		if err == nil {
+			return out, true, nil
+		}
+
+		if ctx.Err() != nil {
+			return nil, false, fmt.Errorf("list processes: %w", ctx.Err())
+		}
+	}
+
+	return nil, false, nil
+}
+
+func parsePSOutput(out []byte, self int, cleanDir string, prefix string) ([]int, error) {
 	var pids []int
 
 	for line := range strings.Lines(string(out)) {
 		field, args, _ := strings.Cut(strings.TrimSpace(line), " ")
-		if !strings.Contains(args, prefix) {
+		if field == "" || !matchesDirArgs(args, cleanDir, prefix) {
 			continue
 		}
 
@@ -128,10 +168,24 @@ func referencing(ctx context.Context, prefix string) ([]int, error) {
 			return nil, fmt.Errorf("parse process list line %q: %w", line, err)
 		}
 
-		if pid != self {
+		if pid > 1 && pid != self {
 			pids = append(pids, pid)
 		}
 	}
 
 	return pids, nil
+}
+
+func matchesDirArgs(args string, cleanDir string, prefix string) bool {
+	if strings.Contains(args, prefix) {
+		return true
+	}
+
+	for field := range strings.FieldsSeq(args) {
+		if field == cleanDir || strings.HasSuffix(field, "="+cleanDir) {
+			return true
+		}
+	}
+
+	return false
 }
