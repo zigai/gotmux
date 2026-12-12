@@ -3,6 +3,7 @@ package tmux
 import (
 	"context"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/zigai/gotmux/internal/wire"
@@ -167,7 +168,7 @@ func validateRunShell(script string, opts RunShellOptions) error {
 }
 
 // runShellArgs builds and validates the command-line arguments for run-shell.
-func runShellArgs(script string, opts RunShellOptions) ([]string, error) {
+func runShellArgs(script string, opts RunShellOptions, escapeDir bool) ([]string, error) {
 	if err := validateRunShell(script, opts); err != nil {
 		return nil, err
 	}
@@ -191,7 +192,12 @@ func runShellArgs(script string, opts RunShellOptions) ([]string, error) {
 	}
 
 	if opts.Dir != "" {
-		args = append(args, "-c", wire.LiteralFormat(opts.Dir))
+		dir := opts.Dir
+		if escapeDir {
+			dir = wire.LiteralFormat(dir)
+		}
+
+		args = append(args, "-c", dir)
 	}
 
 	if opts.Target != "" {
@@ -213,9 +219,7 @@ func (s *Server) RunShell(
 	opts RunShellOptions,
 ) (Result, error) {
 	opts.Dir = s.resolvePath(opts.Dir)
-
-	args, err := runShellArgs(script, opts)
-	if err != nil {
+	if err := validateRunShell(script, opts); err != nil {
 		return failedResult(), opError("Server.RunShell", err)
 	}
 
@@ -224,6 +228,23 @@ func (s *Server) RunShell(
 		return failedResult(), opError("Server.RunShell", err)
 	}
 	defer op.close()
+
+	escapeDir := false
+
+	if strings.ContainsRune(opts.Dir, '#') {
+		info, err := s.verifiedInfo(opCtx, op)
+		if err != nil {
+			return failedResult(), opError("Server.RunShell", err)
+		}
+
+		// tmux 3.8+ expands formats in run-shell -c; 3.6-3.7c pass -c literally.
+		escapeDir = info.Version.AtLeast(3, 8) //nolint:mnd // tmux 3.8 behavior boundary
+	}
+
+	args, err := runShellArgs(script, opts, escapeDir)
+	if err != nil {
+		return failedResult(), opError("Server.RunShell", err)
+	}
 
 	p := plainPlan(command("run-shell", args...))
 	if opts.Background {

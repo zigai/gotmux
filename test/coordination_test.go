@@ -495,7 +495,7 @@ func TestIntegrationRelativeDirResolvesToConfigDir(t *testing.T) {
 
 	res, err := clientSrv.RunShell(
 		ctx,
-		"pwd",
+		"pwd -P",
 		tmux.RunShellOptions{Dir: "sub", IncludeStderr: true},
 	)
 	if err != nil {
@@ -508,7 +508,7 @@ func TestIntegrationRelativeDirResolvesToConfigDir(t *testing.T) {
 
 	resHash, err := clientSrv.RunShell(
 		ctx,
-		"pwd",
+		"pwd -P",
 		tmux.RunShellOptions{Dir: "sub#dir", IncludeStderr: true},
 	)
 	if err != nil {
@@ -540,7 +540,12 @@ func TestIntegrationRelativeDirResolvesToConfigDir(t *testing.T) {
 		t.Fatalf("panes = %v, %v", panes, err)
 	}
 
-	if panes[0].CurrentPath != wantSub {
-		t.Fatalf("control NewSession(Dir=sub) path = %q, want %q", panes[0].CurrentPath, wantSub)
+	gotPanePath := panes[0].CurrentPath
+	if resolved, err := filepath.EvalSymlinks(gotPanePath); err == nil {
+		gotPanePath = resolved
+	}
+
+	if gotPanePath != wantSub {
+		t.Fatalf("control NewSession(Dir=sub) path = %q, want %q", gotPanePath, wantSub)
 	}
 }

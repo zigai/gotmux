@@ -17,7 +17,7 @@ func TestRunShellOptions(t *testing.T) {
 		IncludeStderr:    false,
 		Dir:              "",
 		Target:           "",
-	})
+	}, false)
 	if err == nil || !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("expected ErrUnsupported for Cancel=true, got %v", err)
 	}
@@ -31,7 +31,7 @@ func TestRunShellOptions(t *testing.T) {
 		IncludeStderr:    false,
 		Dir:              "",
 		Target:           "",
-	})
+	}, false)
 	if err == nil || !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("expected ErrUnsupported for ClearEnvironment=true, got %v", err)
 	}
@@ -45,7 +45,7 @@ func TestRunShellOptions(t *testing.T) {
 		IncludeStderr:    false,
 		Dir:              "",
 		Target:           "",
-	})
+	}, false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -63,7 +63,7 @@ func TestRunShellOptions(t *testing.T) {
 		IncludeStderr:    true,
 		Dir:              "",
 		Target:           "",
-	})
+	}, false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -93,7 +93,7 @@ func TestRunShellDelayInSeconds(t *testing.T) {
 			IncludeStderr:    false,
 			Dir:              "",
 			Target:           "",
-		})
+		}, false)
 		if err != nil {
 			t.Fatalf("Delay %v: %v", tt.delay, err)
 		}
@@ -106,13 +106,24 @@ func TestRunShellDelayInSeconds(t *testing.T) {
 }
 
 func TestRunShellDirEscapesFormatCharacters(t *testing.T) {
-	args, err := runShellArgs("pwd", RunShellOptions{Dir: "/tmp/dir#{session_name}"})
+	const dir = "/tmp/dir#{session_name}"
+
+	escaped, err := runShellArgs("pwd", RunShellOptions{Dir: dir}, true)
 	if err != nil {
-		t.Fatalf("runShellArgs: %v", err)
+		t.Fatalf("runShellArgs escaped: %v", err)
 	}
 
-	i := slices.Index(args, "-c")
-	if i < 0 || i+1 >= len(args) || args[i+1] != "/tmp/dir#{a:35}{session_name}" {
-		t.Fatalf("args = %q, want literal escaped -c directory", args)
+	if i := slices.Index(escaped, "-c"); i < 0 || i+1 >= len(escaped) ||
+		escaped[i+1] != "/tmp/dir#{a:35}{session_name}" {
+		t.Fatalf("escaped args = %q, want literal escaped -c directory", escaped)
+	}
+
+	literal, err := runShellArgs("pwd", RunShellOptions{Dir: dir}, false)
+	if err != nil {
+		t.Fatalf("runShellArgs literal: %v", err)
+	}
+
+	if i := slices.Index(literal, "-c"); i < 0 || i+1 >= len(literal) || literal[i+1] != dir {
+		t.Fatalf("literal args = %q, want raw -c directory %q", literal, dir)
 	}
 }
