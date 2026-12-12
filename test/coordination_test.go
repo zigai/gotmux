@@ -434,3 +434,113 @@ func TestIntegrationShellScriptsReachShellLiterally(t *testing.T) {
 
 	assertUserOption(t, ctx, session, "@if_literal", "true")
 }
+
+func TestIntegrationRelativeDirResolvesToConfigDir(t *testing.T) {
+	ctx := integrationContext(t)
+	root := shortTempDir(t)
+	daemonDir := filepath.Join(root, "daemon")
+	clientDir := filepath.Join(root, "client")
+	hashSub := filepath.Join(clientDir, "sub#dir")
+
+	for _, dir := range []string{
+		filepath.Join(daemonDir, "sub"),
+		filepath.Join(clientDir, "sub"),
+		hashSub,
+	} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sock := filepath.Join(root, "s")
+
+	daemonSrv, err := tmux.New(tmux.Config{
+		Binary:     os.Getenv("TMUX_TEST_BINARY"),
+		SocketPath: sock,
+		ConfigFile: "/dev/null",
+		Env:        testEnvironment(root),
+		Dir:        daemonDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := daemonSrv.NewSession(ctx, tmux.NewSessionOptions{Name: "dirs"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = daemonSrv.Kill(context.Background()) })
+
+	clientSrv, err := tmux.New(tmux.Config{
+		Binary:     os.Getenv("TMUX_TEST_BINARY"),
+		SocketPath: sock,
+		ConfigFile: "/dev/null",
+		Env:        testEnvironment(root),
+		Dir:        clientDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wantSub, err := filepath.EvalSymlinks(filepath.Join(clientDir, "sub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wantHash, err := filepath.EvalSymlinks(hashSub)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := clientSrv.RunShell(
+		ctx,
+		"pwd",
+		tmux.RunShellOptions{Dir: "sub", IncludeStderr: true},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := string(bytes.TrimSpace(res.Stdout)); got != wantSub {
+		t.Fatalf("RunShell(Dir=sub) pwd = %q, want %q", got, wantSub)
+	}
+
+	resHash, err := clientSrv.RunShell(
+		ctx,
+		"pwd",
+		tmux.RunShellOptions{Dir: "sub#dir", IncludeStderr: true},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := string(bytes.TrimSpace(resHash.Stdout)); got != wantHash {
+		t.Fatalf("RunShell(Dir=sub#dir) pwd = %q, want %q", got, wantHash)
+	}
+
+	conn, err := clientSrv.OpenControl(ctx, sess.ID(), tmux.ControlOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = conn.Close() })
+
+	ctrlSess, err := conn.Server().NewSession(ctx, tmux.NewSessionOptions{
+		Name:    "ctrl-dir",
+		Dir:     "sub",
+		Program: tmux.Exec("/bin/sh"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	panes, err := ctrlSess.Panes(ctx)
+	if err != nil || len(panes) != 1 {
+		t.Fatalf("panes = %v, %v", panes, err)
+	}
+
+	if panes[0].CurrentPath != wantSub {
+		t.Fatalf("control NewSession(Dir=sub) path = %q, want %q", panes[0].CurrentPath, wantSub)
+	}
+}

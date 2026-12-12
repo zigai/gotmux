@@ -216,6 +216,8 @@ func (s *Server) PrepareAttachTarget(
 		return nil, opError("Server.PrepareAttachTarget", invalid("target"))
 	}
 
+	opts.Dir = s.resolvePath(opts.Dir)
+
 	subArgs, err := attachArgs(target, opts)
 	if err != nil {
 		return nil, opError("Server.PrepareAttachTarget", err)
@@ -279,6 +281,8 @@ func (s Session) Attach(ctx context.Context, streams Streams, opts AttachOptions
 }
 
 func (s Session) attachmentArgs(opts AttachOptions) ([]string, error) {
+	opts.Dir = s.h.server.resolvePath(opts.Dir)
+
 	subArgs, err := attachArgs(s.h.id, opts)
 	if err != nil {
 		return nil, err

@@ -1101,6 +1101,8 @@ func (c Client) Popup(ctx context.Context, opts PopupOptions) error {
 		return opError("Client.Popup", ErrTransportUnsupported)
 	}
 
+	opts.Dir = c.h.server.resolvePath(opts.Dir)
+
 	args, err := popupArgs(c.h.id, opts)
 	if err != nil {
 		return opError("Client.Popup", err)
@@ -1129,6 +1131,8 @@ func (p Pane) Popup(ctx context.Context, opts PopupOptions) error {
 	if p.h.server.conn != nil {
 		return opError("Pane.Popup", ErrTransportUnsupported)
 	}
+
+	opts.Dir = p.h.server.resolvePath(opts.Dir)
 
 	args, err := popupArgsWithTarget("-t", p.h.id, opts)
 	if err != nil {

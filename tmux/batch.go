@@ -416,6 +416,8 @@ func (b *Batch) RespawnPane(pane Pane, opts RespawnOptions) *Batch {
 		return b
 	}
 
+	opts.Dir = b.server.resolvePath(opts.Dir)
+
 	args, err := respawnArgs(pane.h.id, opts)
 	if err != nil {
 		b.fail(err)

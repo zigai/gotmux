@@ -567,6 +567,14 @@ func resolveEndpoint(
 	return endpoint, env, nil
 }
 
+func (s *Server) resolvePath(path string) string {
+	if s == nil || path == "" || filepath.IsAbs(path) || s.config.Dir == "" {
+		return path
+	}
+
+	return filepath.Join(s.config.Dir, path)
+}
+
 func resolveConfigFile(file string, dir string) (string, error) {
 	if file == "" {
 		return "", nil

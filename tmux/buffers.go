@@ -323,6 +323,8 @@ func (s *Server) LoadBufferFile(ctx context.Context, b BufferRef, path string) e
 		return opError("Server.LoadBufferFile", invalid("path"))
 	}
 
+	path = s.resolvePath(path)
+
 	_, err := s.bufferOperation(
 		ctx,
 		"Server.LoadBufferFile",
@@ -347,6 +349,8 @@ func (s *Server) SaveBufferFile(
 	if path == "" || path == "-" || !wire.ValidString(path) {
 		return opError("Server.SaveBufferFile", invalid("path"))
 	}
+
+	path = s.resolvePath(path)
 
 	args := []string{}
 	if appendFile {

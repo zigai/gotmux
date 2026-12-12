@@ -191,7 +191,7 @@ func runShellArgs(script string, opts RunShellOptions) ([]string, error) {
 	}
 
 	if opts.Dir != "" {
-		args = append(args, "-c", opts.Dir)
+		args = append(args, "-c", wire.LiteralFormat(opts.Dir))
 	}
 
 	if opts.Target != "" {
@@ -212,6 +212,8 @@ func (s *Server) RunShell(
 	script string,
 	opts RunShellOptions,
 ) (Result, error) {
+	opts.Dir = s.resolvePath(opts.Dir)
+
 	args, err := runShellArgs(script, opts)
 	if err != nil {
 		return failedResult(), opError("Server.RunShell", err)

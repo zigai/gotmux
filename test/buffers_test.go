@@ -141,6 +141,102 @@ func TestIntegrationBufferFiles(t *testing.T) {
 	assertFileBytes(t, destination, want)
 }
 
+func TestIntegrationControlBufferFilesResolveRelativeToConfigDir(t *testing.T) {
+	ctx := integrationContext(t)
+	root := shortTempDir(t)
+	daemonDir := filepath.Join(root, "daemon")
+	clientDir := filepath.Join(root, "client")
+
+	for _, dir := range []string{daemonDir, clientDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := os.WriteFile(
+		filepath.Join(daemonDir, "rel.txt"),
+		[]byte("FROM-DAEMON\n"),
+		0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(
+		filepath.Join(clientDir, "rel.txt"),
+		[]byte("FROM-CLIENT\n"),
+		0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	sock := filepath.Join(root, "s")
+
+	daemonSrv, err := tmux.New(tmux.Config{
+		Binary:     os.Getenv("TMUX_TEST_BINARY"),
+		SocketPath: sock,
+		ConfigFile: "/dev/null",
+		Env:        testEnvironment(root),
+		Dir:        daemonDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := daemonSrv.NewSession(ctx, tmux.NewSessionOptions{Name: "bufs"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = daemonSrv.Kill(context.Background()) })
+
+	clientSrv, err := tmux.New(tmux.Config{
+		Binary:     os.Getenv("TMUX_TEST_BINARY"),
+		SocketPath: sock,
+		ConfigFile: "/dev/null",
+		Env:        testEnvironment(root),
+		Dir:        clientDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	conn, err := clientSrv.OpenControl(ctx, sess.ID(), tmux.ControlOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = conn.Close() })
+
+	buf, err := tmux.NamedBuffer("rel-buf")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := conn.Server().LoadBufferFile(ctx, buf, "rel.txt"); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := clientSrv.ReadBuffer(ctx, buf)
+	if err != nil || string(got) != "FROM-CLIENT\n" {
+		t.Fatalf("control LoadBufferFile(rel.txt) = %q, %v; want %q", got, err, "FROM-CLIENT\n")
+	}
+
+	if err := conn.Server().SaveBufferFile(ctx, buf, "saved-rel.txt", false); err != nil {
+		t.Fatal(err)
+	}
+
+	assertFileBytes(t, filepath.Join(clientDir, "saved-rel.txt"), []byte("FROM-CLIENT\n"))
+
+	if _, err := os.Stat(
+		filepath.Join(daemonDir, "saved-rel.txt"),
+	); !errors.Is(
+		err,
+		os.ErrNotExist,
+	) {
+		t.Fatalf("control SaveBufferFile wrote into daemon dir: %v", err)
+	}
+}
+
 func assertFileBytes(t *testing.T, path string, want []byte) {
 	t.Helper()
 

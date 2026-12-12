@@ -257,6 +257,8 @@ func (s *Server) NewSession(ctx context.Context, opts NewSessionOptions) (Sessio
 		return Session{}, opError("Server.NewSession", invalid("startup policy or size"))
 	}
 
+	opts.Dir = s.resolvePath(opts.Dir)
+
 	args, err := newSessionArgs(opts)
 	if err != nil {
 		return Session{}, opError("Server.NewSession", err)
@@ -377,6 +379,8 @@ func (s Session) NewWindow(ctx context.Context, opts NewWindowOptions) (WindowLi
 	}
 	defer op.close()
 
+	opts.Dir = s.h.server.resolvePath(opts.Dir)
+
 	args, err := newWindowArgs(s.h.id, opts)
 	if err != nil {
 		return WindowLink{}, opError("Session.NewWindow", err)
@@ -438,6 +442,8 @@ func (p Pane) Split(ctx context.Context, opts SplitOptions) (Pane, error) {
 		return Pane{}, opError("Pane.Split", invalid("direction"))
 	}
 
+	opts.Dir = p.h.server.resolvePath(opts.Dir)
+
 	args, err := splitArgs(p.h.id, opts)
 	if err != nil {
 		return Pane{}, opError("Pane.Split", err)
@@ -490,6 +496,8 @@ func createNewPane(
 		return Pane{}, opError(opName, err)
 	}
 	defer op.close()
+
+	opts.Dir = h.server.resolvePath(opts.Dir)
 
 	args, err := newPaneArgs(targetID, opts)
 	if err != nil {

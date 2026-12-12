@@ -442,6 +442,8 @@ func respawnArgs(target string, opts RespawnOptions) ([]string, error) {
 }
 
 func respawn(ctx context.Context, label string, h handle, name string, opts RespawnOptions) error {
+	opts.Dir = h.server.resolvePath(opts.Dir)
+
 	args, err := respawnArgs(h.id, opts)
 	if err != nil {
 		return opError(label, err)

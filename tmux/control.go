@@ -822,6 +822,8 @@ func (s *Server) controlNewSessionArgs(
 		return nil, err
 	}
 
+	opts.Dir = s.resolvePath(opts.Dir)
+
 	cmdArgs := append([]string{"new-session", "-f", flags}, newSessionFlags(opts)...)
 
 	envArgs, err := tmuxEnvArgs(opts.TmuxEnv)

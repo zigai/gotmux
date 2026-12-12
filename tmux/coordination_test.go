@@ -104,3 +104,15 @@ func TestRunShellDelayInSeconds(t *testing.T) {
 		}
 	}
 }
+
+func TestRunShellDirEscapesFormatCharacters(t *testing.T) {
+	args, err := runShellArgs("pwd", RunShellOptions{Dir: "/tmp/dir#{session_name}"})
+	if err != nil {
+		t.Fatalf("runShellArgs: %v", err)
+	}
+
+	i := slices.Index(args, "-c")
+	if i < 0 || i+1 >= len(args) || args[i+1] != "/tmp/dir#{a:35}{session_name}" {
+		t.Fatalf("args = %q, want literal escaped -c directory", args)
+	}
+}
