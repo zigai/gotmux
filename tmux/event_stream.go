@@ -280,6 +280,8 @@ func (s *EventStream) finish(err error, discard bool) {
 		err = io.EOF
 	}
 
+	s.release()
+
 	s.mu.Lock()
 
 	first := s.terminal == nil
@@ -297,7 +299,6 @@ func (s *EventStream) finish(err error, discard bool) {
 	s.mu.Unlock()
 
 	if first {
-		s.release()
 		close(s.done)
 	}
 

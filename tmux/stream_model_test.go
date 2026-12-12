@@ -275,6 +275,74 @@ func (m *rapidEventStreamModel) verifyInvariants() {
 	}
 }
 
+func TestEventStreamReleasesReservationBeforeTerminal(t *testing.T) {
+	opts, err := normalizeControlOptions(ControlOptions{
+		EventBytes: 4096,
+		MaxStreams: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+
+	done := make(chan struct{})
+	close(done)
+
+	c := &Connection{
+		cancel:  cancel,
+		stopCh:  make(chan struct{}),
+		opts:    opts,
+		streams: map[*EventStream]struct{}{},
+		done:    done,
+	}
+
+	life, end := context.WithCancel(t.Context())
+
+	s, err := c.Events(life, EventOptions{MaxBytes: 4096, MaxCount: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c.mu.Lock()
+	end()
+
+	for range 100 {
+		s.mu.Lock()
+		term := s.terminal
+		s.mu.Unlock()
+
+		if term != nil {
+			c.mu.Unlock()
+			t.Fatalf(
+				"terminal state %v published while reservation %d still held",
+				term,
+				c.eventReserved,
+			)
+		}
+
+		time.Sleep(time.Millisecond)
+	}
+
+	c.mu.Unlock()
+
+	select {
+	case <-s.done:
+	case <-time.After(time.Second):
+		t.Fatal("stream did not finish after releasing connection lock")
+	}
+
+	replacement, err := c.Events(t.Context(), EventOptions{MaxBytes: 4096, MaxCount: 4})
+	if err != nil {
+		t.Fatalf("Events immediately after terminal stream: %v", err)
+	}
+
+	_ = replacement.Close()
+
+	c.stop(nil, true)
+}
+
 func TestCmpSnapshotCloneSemantics(t *testing.T) {
 	s := localServer(t)
 
