@@ -3,9 +3,11 @@
 package tmuxtest_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -16,6 +18,45 @@ import (
 	"github.com/zigai/gotmux/tmux"
 	"github.com/zigai/gotmux/tmuxtest"
 )
+
+func TestMain(m *testing.M) {
+	if os.Getenv("GOTMUX_TEST_DETACH_CHILD") == "1" {
+		pidFile := os.Getenv("GOTMUX_TEST_PIDFILE")
+		tmpFile := pidFile + ".tmp"
+
+		if err := os.WriteFile(tmpFile, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+			os.Exit(4)
+		}
+
+		if err := os.Rename(tmpFile, pidFile); err != nil {
+			os.Exit(5)
+		}
+
+		time.Sleep(60 * time.Second)
+		os.Exit(0)
+	}
+
+	if os.Getenv("GOTMUX_TEST_DETACH_SPAWN") == "1" {
+		exe, err := os.Executable()
+		if err != nil {
+			os.Exit(2)
+		}
+
+		cmd := exec.CommandContext(context.Background(), exe)
+
+		cmd.Env = append(os.Environ(), "GOTMUX_TEST_DETACH_CHILD=1")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+
+		if err := cmd.Start(); err != nil {
+			os.Exit(3)
+		}
+
+		time.Sleep(60 * time.Second)
+		os.Exit(0)
+	}
+
+	os.Exit(m.Run())
+}
 
 func TestLongNameAndCleanup(t *testing.T) {
 	longRoot := filepath.Join(t.TempDir(), strings.Repeat("long-temp-root-", 10))
@@ -334,15 +375,20 @@ func TestCleanupKillsDetachedPaneGrandchild(t *testing.T) {
 	recorder := newCleanupRecorder(t)
 	server := tmuxtest.NewServer(recorder)
 
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
-	script := fmt.Sprintf(
-		`setsid /bin/sh -c 'echo $$ > %q; exec sleep 60' >/dev/null 2>&1 </dev/null & exec sleep 60`,
-		pidFile,
-	)
 
 	if _, err := server.NewSession(t.Context(), tmux.NewSessionOptions{
 		Name:    "detached",
-		Program: tmux.Shell(script),
+		Program: tmux.Exec(exe),
+		Env: map[string]string{
+			"GOTMUX_TEST_DETACH_SPAWN": "1",
+			"GOTMUX_TEST_PIDFILE":      pidFile,
+		},
 	}); err != nil {
 		t.Fatal(err)
 	}
