@@ -924,7 +924,7 @@ func (c Client) Message(ctx context.Context, text string) error {
 		"-c",
 		c.h.id,
 		"--",
-		wire.LiteralFormat(text),
+		wire.LiteralTimeFormat(text),
 	)
 }
 
@@ -950,7 +950,7 @@ func (c Client) MessageWith(ctx context.Context, text string, opts MessageOption
 		args = append(args, "-d", strconv.FormatInt(int64(millis), 10))
 	}
 
-	args = append(args, "--", wire.LiteralFormat(text))
+	args = append(args, "--", wire.LiteralTimeFormat(text))
 
 	return c.h.act(ctx, "Client.Message", "display-message", args...)
 }
@@ -977,7 +977,7 @@ func (p Pane) Message(ctx context.Context, text string) error {
 		"-t",
 		p.h.id,
 		"--",
-		wire.LiteralFormat(text),
+		wire.LiteralTimeFormat(text),
 	)
 }
 
@@ -1005,7 +1005,7 @@ func (s *Server) Message(ctx context.Context, text string) error {
 	_, err = s.execute(
 		opCtx,
 		op,
-		emptyPlan(command("display-message", "--", wire.LiteralFormat(text))),
+		emptyPlan(command("display-message", "--", wire.LiteralTimeFormat(text))),
 		nil,
 		nil,
 	)
@@ -1931,7 +1931,7 @@ func promptArgs(clientID string, template PromptTemplate, opts PromptOptions) ([
 	}
 
 	if opts.Label != "" {
-		args = append(args, "-p", wire.LiteralFormat(opts.Label))
+		args = append(args, "-p", wire.LiteralTimeFormat(opts.Label))
 	}
 
 	if opts.Initial != "" {

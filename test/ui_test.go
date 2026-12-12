@@ -618,3 +618,29 @@ func assertUnprobedClientSession(
 		)
 	}
 }
+
+func TestIntegrationMessageAndPromptRenderStrftimeLiterally(t *testing.T) {
+	server, session, ctx := apiFixture(t)
+	client, terminal, output := uiClient(t, ctx, server, session)
+
+	if err := client.Message(ctx, "TGO %s MSG"); err != nil {
+		t.Fatal(err)
+	}
+
+	awaitObservation(t, ctx, "literal status message", func() bool {
+		return output.contains("TGO %s MSG")
+	})
+
+	template := tmux.PromptTemplate("set-option -t " + string(session.ID()) + " @p ok")
+	if err := client.Prompt(ctx, template, tmux.PromptOptions{Label: "TGO %s PROMPT"}); err != nil {
+		t.Fatal(err)
+	}
+
+	awaitObservation(t, ctx, "literal prompt label", func() bool {
+		return output.contains("TGO %s PROMPT")
+	})
+
+	if _, err := terminal.WriteString("\x1b"); err != nil {
+		t.Fatal(err)
+	}
+}

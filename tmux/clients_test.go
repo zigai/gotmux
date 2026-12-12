@@ -1041,6 +1041,78 @@ func TestMessageWithRoundsDurationUpToMilliseconds(t *testing.T) {
 	}
 }
 
+func TestMessageAndPromptLabelEscapeStrftime(t *testing.T) {
+	const (
+		raw     = "Progress: %d%% #{session_name}"
+		escaped = "Progress: %%d%%%% #{a:35}{session_name}"
+	)
+
+	args, err := promptArgs("/dev/pts/7", "display-message ok", PromptOptions{Label: raw})
+	if err != nil {
+		t.Fatalf("promptArgs: %v", err)
+	}
+
+	if i := slices.Index(args, "-p"); i < 0 || i+1 >= len(args) || args[i+1] != escaped {
+		t.Fatalf("promptArgs = %q, want -p %q", args, escaped)
+	}
+
+	for _, tc := range []struct {
+		name string
+		call func(s *Server) error
+	}{
+		{
+			name: "Client.Message",
+			call: func(s *Server) error {
+				c := Client{h: s.newHandle("/dev/pts/7", ObjectKindClient, fixtureIdentity(s))}
+				c.h.client = clientCheck{name: "/dev/pts/7", pid: 77, created: 100}
+
+				return c.Message(t.Context(), raw)
+			},
+		},
+		{
+			name: "Client.MessageWith",
+			call: func(s *Server) error {
+				c := Client{h: s.newHandle("/dev/pts/7", ObjectKindClient, fixtureIdentity(s))}
+				c.h.client = clientCheck{name: "/dev/pts/7", pid: 77, created: 100}
+
+				return c.MessageWith(t.Context(), raw, MessageOptions{})
+			},
+		},
+		{
+			name: "Pane.Message",
+			call: func(s *Server) error {
+				p := Pane{h: s.newHandle("%1", ObjectKindPane, fixtureIdentity(s))}
+
+				return p.Message(t.Context(), raw)
+			},
+		},
+		{
+			name: "Server.Message",
+			call: func(s *Server) error {
+				return s.Message(t.Context(), raw)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, response, log := mockScriptServer(t)
+			writeMockResponse(t, response, []byte(guardOK))
+
+			if err := tc.call(s); err != nil {
+				t.Fatal(err)
+			}
+
+			logged, err := os.ReadFile(log)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if !bytes.Contains(logged, []byte(escaped)) {
+				t.Fatalf("display-message args = %q, want %q", logged, escaped)
+			}
+		})
+	}
+}
+
 func TestPromptHistoryEntries(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
