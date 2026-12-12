@@ -296,19 +296,19 @@ func TestParseTmuxVarsPIDRange(t *testing.T) {
 }
 
 func TestVersionGates(t *testing.T) {
-	for _, s := range []string{"3.6", "tmux 3.6a", "3.6b", "3.7c", "4.0"} {
-		if !ParseVersion(s).AtLeast(3, 6) {
+	for _, s := range []string{"3.7", "tmux 3.7c", "3.8", "4.0"} {
+		if !ParseVersion(s).AtLeast(3, 7) {
 			t.Fatal(s)
 		}
 	}
 
-	for _, s := range []string{"3.6-next", "next-3.8", "3.7vendor"} {
+	for _, s := range []string{"3.7-next", "next-3.8", "3.7vendor"} {
 		if err := supportedVersion(ParseVersion(s)); err != nil {
 			t.Fatal("expected supported:", s, err)
 		}
 	}
 
-	for _, s := range []string{"3.5a", "2.9", "unknown"} {
+	for _, s := range []string{"3.6b", "3.6", "3.5a", "2.9", "unknown"} {
 		if supportedVersion(ParseVersion(s)) == nil {
 			t.Fatal("expected unsupported:", s)
 		}
@@ -319,16 +319,16 @@ func TestVersionGates(t *testing.T) {
 		t.Fatal(v)
 	}
 
-	spaced := ParseVersion("  tmux 3.6  ")
-	if spaced.Raw != "  tmux 3.6  " || spaced.Major != 3 || spaced.Minor != 6 ||
+	spaced := ParseVersion("  tmux 3.7  ")
+	if spaced.Raw != "  tmux 3.7  " || spaced.Major != 3 || spaced.Minor != 7 ||
 		!spaced.Recognized {
-		t.Fatalf("ParseVersion(%q) = %+v, want 3.6 recognized", spaced.Raw, spaced)
+		t.Fatalf("ParseVersion(%q) = %+v, want 3.7 recognized", spaced.Raw, spaced)
 	}
 }
 
 func TestOpenBSDReleaseIsNotTmuxVersion(t *testing.T) {
 	v := ParseVersion("tmux openbsd-6.9")
-	if v.Major != 0 || v.Minor != 0 || v.AtLeast(3, 6) || v.Recognized {
+	if v.Major != 0 || v.Minor != 0 || v.AtLeast(3, 7) || v.Recognized {
 		t.Fatalf("ParseVersion(%q) = %+v, want no tmux version", v.Raw, v)
 	}
 
@@ -343,8 +343,8 @@ func TestOpenBSDReleaseIsNotTmuxVersion(t *testing.T) {
 	}{
 		{version: "openbsd-7.8", evidence: "1048576", supported: true},
 		{version: "openbsd-6.9", evidence: "", supported: false},
-		{version: "3.5a", evidence: "1048576", supported: false},
-		{version: "3.6", evidence: "", supported: true},
+		{version: "3.6b", evidence: "1048576", supported: false},
+		{version: "3.7", evidence: "", supported: true},
 	} {
 		d := &recordDecoder{
 			kind: "server",
@@ -604,18 +604,19 @@ func TestStartupVersionPatternMatchesStableGate(t *testing.T) {
 	for _, version := range []string{
 		"3.5",
 		"3.6",
-		"3.6a",
+		"3.6b",
+		"3.7",
 		"3.7c",
 		"3.10",
 		"4.0",
 		"10.1b",
 		"3.7-vendor",
-		"03.6",
-		"3.06",
+		"03.7",
+		"3.07",
 	} {
-		if got, want := re.MatchString(version), ParseVersion(version).AtLeast(3, 6); got != want {
+		if got, want := re.MatchString(version), ParseVersion(version).AtLeast(3, 7); got != want {
 			// Noncanonical numeric spellings are intentionally rejected on startup.
-			if version == "03.6" || version == "3.06" {
+			if version == "03.7" || version == "3.07" {
 				continue
 			}
 

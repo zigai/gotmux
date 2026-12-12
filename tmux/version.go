@@ -13,11 +13,11 @@ import (
 )
 
 const (
-	supportedStablePattern = `^([a-zA-Z_-]+-)?(([4-9]|[1-9][0-9]+)[.][0-9]+|3[.]([6-9]|[1-9][0-9]+))([^0-9].*)?$` +
+	supportedStablePattern = `^([a-zA-Z_-]+-)?(([4-9]|[1-9][0-9]+)[.][0-9]+|3[.]([7-9]|[1-9][0-9]+))([^0-9].*)?$` +
 		`|^master$|^next$`
 	unsupportedStartupVersion = "TGO-GUARD-1:unsupported-version\n"
 	minMajorVersion           = 3
-	minMinorVersion           = 6
+	minMinorVersion           = 7
 
 	unversionedPrefix = "openbsd-"
 )
@@ -25,12 +25,12 @@ const (
 var versionPattern = regexp.MustCompile(`^(?:([a-zA-Z_-]+)-)?(\d+)\.(\d+)([a-z]?)(.*)$`)
 
 // Version retains the exact version string reported by tmux alongside parsed numeric components.
-// Recognized is true only for canonical stable releases (e.g. "3.6", "3.6a"); git/vendor builds return false.
+// Recognized is true only for canonical stable releases (e.g. "3.7", "3.7c"); git/vendor builds return false.
 // OpenBSD base builds report "openbsd-<OS release>"; they keep zero Major and Minor
 // and the whole string as Suffix, because the release number is not a tmux version.
 type (
 	Version struct {
-		// Raw is the original unparsed version string (e.g. "tmux 3.6a").
+		// Raw is the original unparsed version string (e.g. "tmux 3.7c").
 		Raw string
 
 		Major int
@@ -65,7 +65,7 @@ type (
 	}
 )
 
-// ParseVersion parses a raw tmux version string (such as "tmux 3.6a" or "3.6") into
+// ParseVersion parses a raw tmux version string (such as "tmux 3.7c" or "3.7") into
 // structured [Version] components. Leading "tmux " prefixes and whitespace are stripped.
 func ParseVersion(raw string) Version {
 	v := Version{Raw: raw, Major: 0, Minor: 0, Patch: "", Suffix: "", Recognized: false}
@@ -221,7 +221,7 @@ func (v Version) unversioned() bool {
 func supportedVersion(v Version) error {
 	if v.unversioned() {
 		return unsupportedVersion(
-			"tmux version (cannot verify 3.6+ from an OpenBSD release string)",
+			"tmux version (cannot verify 3.7+ from an OpenBSD release string)",
 			v,
 		)
 	}
@@ -230,7 +230,7 @@ func supportedVersion(v Version) error {
 		return nil
 	}
 
-	return unsupportedVersion("tmux version (requires 3.6+)", v)
+	return unsupportedVersion("tmux version (requires 3.7+)", v)
 }
 
 func daemonVersion(d *recordDecoder) (Version, error) {

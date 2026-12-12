@@ -57,7 +57,7 @@ func encodeTestPaneRecord(s *Server, id string) []byte {
 		"pid":          "42",
 		"start_time":   "100",
 		"socket_path":  s.endpoint.String(),
-		"version":      "3.6",
+		"version":      "3.7",
 		"pane_id":      id,
 		"window_id":    "@2",
 		"session_id":   "$0",

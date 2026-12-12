@@ -308,7 +308,7 @@ func TestOpenBSDBuildRequiresFeatureEvidence(t *testing.T) {
 				return
 			}
 
-			if err != nil || !supportedDaemonVersion(info.Version) || info.Version.AtLeast(3, 6) {
+			if err != nil || !supportedDaemonVersion(info.Version) || info.Version.AtLeast(3, 7) {
 				t.Fatalf("Probe = %+v, %v, want an accepted unversioned build", info.Version, err)
 			}
 

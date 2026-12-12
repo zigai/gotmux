@@ -762,7 +762,7 @@ func TestVerifyStartupRejectsMalformedClientRecord(t *testing.T) {
 		"42",
 		"100",
 		s.endpoint.String(),
-		"3.6",
+		"3.7",
 		"1",
 		"/dev/pts/1",
 		"/dev/pts/1",

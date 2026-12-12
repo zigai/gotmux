@@ -345,7 +345,7 @@ func (g *guard) unwrap(r Result, err error) (Result, error) {
 		{guardLinkChanged, ErrLinkChanged},
 		{guardClientChanged, ErrClientChanged},
 		{guardPaneChanged, ErrPaneChanged},
-		{unsupportedStartupVersion, unsupported("tmux version (requires 3.6+)")},
+		{unsupportedStartupVersion, unsupported("tmux version (requires 3.7+)")},
 	}
 	for _, c := range cases {
 		if bytes.HasPrefix(r.Stdout, []byte(c.prefix)) {

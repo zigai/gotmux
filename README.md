@@ -26,7 +26,7 @@ go get github.com/zigai/gotmux
 import "github.com/zigai/gotmux/tmux"
 ```
 
-Requires Go 1.26+ and tmux 3.6+.
+Requires Go 1.26+ and tmux 3.7+.
 
 ## Examples
 

@@ -1,10 +1,7 @@
 {
-  "minimum_version": "3.6",
-  "source": "https://raw.githubusercontent.com/tmux/tmux/3.6/options-table.c",
+  "minimum_version": "3.7",
+  "source": "https://raw.githubusercontent.com/tmux/tmux/3.7c/options-table.c",
   "scope_sources": [
-    "https://raw.githubusercontent.com/tmux/tmux/3.6/options-table.c",
-    "https://raw.githubusercontent.com/tmux/tmux/3.6a/options-table.c",
-    "https://raw.githubusercontent.com/tmux/tmux/3.6b/options-table.c",
     "https://raw.githubusercontent.com/tmux/tmux/3.7c/options-table.c",
     "https://raw.githubusercontent.com/tmux/tmux/3.8/options-table.c",
     "https://raw.githubusercontent.com/tmux/tmux/master/options-table.c"

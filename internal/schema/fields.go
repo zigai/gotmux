@@ -1,4 +1,4 @@
-// Package schema is the checked-in metadata dialect for stock tmux 3.6+.
+// Package schema is the checked-in metadata dialect for stock tmux 3.7+.
 // Fields in these lists are an explicit supported schema, not all tmux formats.
 package schema
 

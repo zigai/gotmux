@@ -49,7 +49,7 @@ func TestRecordRoundTrip(t *testing.T) {
 }
 
 func TestQuotedRecordFields(t *testing.T) {
-	// tmux 3.8 quotes newlines; 3.6 and 3.7 leave them raw.
+	// tmux 3.8 quotes newlines; 3.7 leaves them raw.
 	data := []byte("TGO1:7:=|=a\\|b|=c\\\\|=d\\\ne\nf|3:x,y,=\\ \\#\\{|=%end 1 2 1\nTGO1:0:|\nrest")
 	want := []string{"", "a|b", `c\`, "d\ne\nf", "x,y", " #{", "%end 1 2 1\nTGO1:0:"}
 	record := data[:len(data)-len("rest")]

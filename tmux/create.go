@@ -281,7 +281,7 @@ func (s *Server) NewSession(ctx context.Context, opts NewSessionOptions) (Sessio
 		return Session{}, opError(
 			"Server.NewSession",
 			unsupported(
-				"answering tmux version requires recognized stable 3.6+ or verifiable 3.6 features",
+				"answering tmux version requires recognized stable 3.7+ or verifiable 3.7 features",
 			),
 		)
 	}

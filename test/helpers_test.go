@@ -204,9 +204,9 @@ func fatalCommand(t *testing.T, call string, err error) {
 	t.Fatalf("%s failed: %v", call, err)
 }
 
-// supportedDaemonVersion accepts numeric 3.6+ and the unversioned OpenBSD form, which
-// the library accepts only after the daemon shows a tmux 3.6 feature.
+// supportedDaemonVersion accepts numeric 3.7+ and the unversioned OpenBSD form, which
+// the library accepts only after the daemon shows a supported feature.
 func supportedDaemonVersion(v tmux.Version) bool {
-	return v.AtLeast(3, 6) ||
+	return v.AtLeast(3, 7) ||
 		(v.Major == 0 && v.Minor == 0 && strings.HasPrefix(v.Suffix, "openbsd-"))
 }

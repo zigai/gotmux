@@ -33,7 +33,7 @@ func paneFixture(s *Server) map[string]string {
 	m["pid"] = "42"
 	m["start_time"] = "100"
 	m["socket_path"] = s.endpoint.String()
-	m["version"] = "3.6"
+	m["version"] = "3.7"
 	m["pane_id"] = "%7"
 	m["window_id"] = "@2"
 	m["session_id"] = "$0"
@@ -61,7 +61,7 @@ func sessionFixture(s *Server) map[string]string {
 	m["pid"] = "42"
 	m["start_time"] = "100"
 	m["socket_path"] = s.endpoint.String()
-	m["version"] = "3.6"
+	m["version"] = "3.7"
 	m["session_id"] = "$0"
 	m["session_name"] = "unit-session"
 	m["session_created"] = "100"
@@ -86,7 +86,7 @@ func windowFixture(s *Server) map[string]string {
 	m["pid"] = "42"
 	m["start_time"] = "100"
 	m["socket_path"] = s.endpoint.String()
-	m["version"] = "3.6"
+	m["version"] = "3.7"
 	m["window_id"] = "@2"
 	m["session_id"] = "$0"
 	m["window_name"] = "unit-window"
@@ -114,7 +114,7 @@ func clientFixture(s *Server) map[string]string {
 	m["pid"] = "42"
 	m["start_time"] = "100"
 	m["socket_path"] = s.endpoint.String()
-	m["version"] = "3.6"
+	m["version"] = "3.7"
 	m["client_name"] = "/dev/pts/1"
 	m["client_tty"] = "/dev/pts/1"
 	m["client_pid"] = "1234"
@@ -805,7 +805,7 @@ func TestOptionalNonnegativeDecoder(t *testing.T) {
 
 func TestRecordSetRejectsMalformedData(t *testing.T) {
 	s := localServer(t)
-	header := wire.EncodeRecord([]string{"42", "100", s.Endpoint().String(), "3.6", "1048576"})
+	header := wire.EncodeRecord([]string{"42", "100", s.Endpoint().String(), "3.7", "1048576"})
 
 	req, err := recordQueryRequest(
 		RecordQuery{Kind: ObjectKindPane, Fields: []string{"pane_id"}, Filter: ""},
@@ -822,12 +822,12 @@ func TestRecordSetRejectsMalformedData(t *testing.T) {
 		{
 			name: "extra identity field",
 			data: wire.EncodeRecord(
-				[]string{"42", "100", s.Endpoint().String(), "3.6", "1048576", "extra"},
+				[]string{"42", "100", s.Endpoint().String(), "3.7", "1048576", "extra"},
 			),
 		},
 		{
 			name: "invalid identity",
-			data: wire.EncodeRecord([]string{"0", "100", s.Endpoint().String(), "3.6", "1048576"}),
+			data: wire.EncodeRecord([]string{"0", "100", s.Endpoint().String(), "3.7", "1048576"}),
 		},
 		{name: "torn identity", data: header[:len(header)-1]},
 		{

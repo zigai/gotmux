@@ -237,7 +237,7 @@ func (s *Server) RunShell(
 			return failedResult(), opError("Server.RunShell", err)
 		}
 
-		// tmux 3.8+ expands formats in run-shell -c; 3.6-3.7c pass -c literally.
+		// tmux 3.8+ expands formats in run-shell -c; 3.7 passes -c literally.
 		escapeDir = info.Version.AtLeast(3, 8) //nolint:mnd // tmux 3.8 behavior boundary
 	}
 

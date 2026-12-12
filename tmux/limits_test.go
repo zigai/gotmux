@@ -541,13 +541,13 @@ func TestOperationErrorRedactsArgumentsAndOutput(t *testing.T) {
 	}
 }
 
-func TestStartRefusesBinaryOlderThan36(t *testing.T) {
+func TestStartRefusesBinaryOlderThan37(t *testing.T) {
 	for _, tc := range []struct {
 		version string
 		refused bool
 	}{
-		{"tmux 3.5a", true},
-		{"tmux 3.6", false},
+		{"tmux 3.6b", true},
+		{"tmux 3.7", false},
 	} {
 		t.Run(tc.version, func(t *testing.T) {
 			s, dir := standInServer(t, limitsWith(0, 0, 0, 0), func(dir string) string {
@@ -577,7 +577,7 @@ esac
 				}
 
 				if started {
-					t.Fatal("new-session ran with a tmux older than 3.6")
+					t.Fatal("new-session ran with a tmux older than 3.7")
 				}
 
 				return
