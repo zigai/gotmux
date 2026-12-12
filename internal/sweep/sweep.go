@@ -15,7 +15,40 @@ import (
 	"time"
 )
 
-const pollInterval = 50 * time.Millisecond
+const (
+	pollInterval = 50 * time.Millisecond
+	waitInterval = 20 * time.Millisecond
+)
+
+// Wait polls until no processes reference dir or ctx expires, reporting whether dir became clear.
+func Wait(ctx context.Context, dir string) bool {
+	cleanDir := filepath.Clean(dir)
+	if dir == "" || cleanDir == string(filepath.Separator) {
+		return true
+	}
+
+	prefix := cleanDir + string(filepath.Separator)
+
+	ticker := time.NewTicker(waitInterval)
+	defer ticker.Stop()
+
+	for {
+		pids, err := referencing(ctx, cleanDir, prefix)
+		if err != nil {
+			return false
+		}
+
+		if len(pids) == 0 {
+			return true
+		}
+
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ticker.C:
+		}
+	}
+}
 
 // Kill sends SIGKILL to processes whose command line, environment, or working directory references
 // dir and to every process group in groups, repeating until they exit or timeout passes. It returns

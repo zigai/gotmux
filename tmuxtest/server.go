@@ -21,6 +21,7 @@ import (
 
 const (
 	cleanupTimeout   = 5 * time.Second
+	graceWaitTimeout = 500 * time.Millisecond
 	forceTimeout     = 2 * time.Second
 	exitPollInterval = 10 * time.Millisecond
 	startupTimeout   = 10 * time.Second
@@ -135,14 +136,25 @@ func cleanupDaemon(tb testing.TB, server *tmux.Server, dir string) {
 	defer cancel()
 
 	panes, stopped := stopDaemons(ctx, tb, server, dir)
+	groups := paneGroups(panes)
 
 	if stopped {
 		// Pane programs outlive the server for a moment and may still write into HOME, which is
 		// the fixture directory, such as bash saving its history on SIGHUP.
-		waitForPanePrograms(ctx, tb, panes, dir)
+		allPanesExited := waitForPanePrograms(ctx, tb, panes, dir)
+
+		// A test may have stopped its own or a replacement daemon right before cleanup;
+		// allow already-exiting processes to finish before force-killing leftovers.
+		graceCtx, graceCancel := context.WithTimeout(ctx, graceWaitTimeout)
+		clearDir := sweep.Wait(graceCtx, dir)
+
+		graceCancel()
+
+		if allPanesExited && clearDir {
+			return
+		}
 	}
 
-	groups := paneGroups(panes)
 	forceKill(tb, dir, groups)
 }
 
@@ -226,8 +238,15 @@ func livePanes(ctx context.Context, server *tmux.Server) ([]tmux.PaneInfo, error
 	return panes, nil
 }
 
-func waitForPanePrograms(ctx context.Context, tb testing.TB, panes []tmux.PaneInfo, dir string) {
+func waitForPanePrograms(
+	ctx context.Context,
+	tb testing.TB,
+	panes []tmux.PaneInfo,
+	dir string,
+) bool {
 	tb.Helper()
+
+	allExited := true
 
 	for _, pane := range panes {
 		// tmux reports no PID for a dead pane, and kill(0, 0) would probe this process's group.
@@ -237,6 +256,9 @@ func waitForPanePrograms(ctx context.Context, tb testing.TB, panes []tmux.PaneIn
 
 		if err := waitForExit(ctx, pane.PID); err != nil {
 			tb.Errorf("fixture pane process %d outlived cleanup at %s: %v", pane.PID, dir, err)
+
+			allExited = false
+
 			continue
 		}
 
@@ -247,8 +269,12 @@ func waitForPanePrograms(ctx context.Context, tb testing.TB, panes []tmux.PaneIn
 				dir,
 				err,
 			)
+
+			allExited = false
 		}
 	}
+
+	return allExited
 }
 
 func paneGroups(panes []tmux.PaneInfo) []int {
