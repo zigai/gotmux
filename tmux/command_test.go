@@ -475,6 +475,26 @@ func TestDiscoveryStartsNoClientForAStaleSocket(t *testing.T) {
 	}
 }
 
+func TestSocketDirsUsesConfigEnvAndDir(t *testing.T) {
+	base := t.TempDir()
+	uidDir := "tmux-" + strconv.Itoa(os.Getuid())
+
+	t.Setenv("TMUX_TMPDIR", filepath.Join(base, "host-env"))
+
+	dirs, err := socketDirs(Config{
+		Dir: base,
+		Env: []string{"TMUX_TMPDIR=rel-tmp"},
+	})
+	if err != nil {
+		t.Fatalf("socketDirs: %v", err)
+	}
+
+	want := []string{filepath.Join(base, "rel-tmp", uidDir)}
+	if !slices.Equal(dirs, want) {
+		t.Fatalf("socketDirs = %q, want %q", dirs, want)
+	}
+}
+
 func TestPrepareAttachTargetValidation(t *testing.T) {
 	s := localServer(t)
 

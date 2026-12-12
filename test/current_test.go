@@ -303,6 +303,41 @@ func TestIntegrationRepeatedDiscoveryStartsOneClientPerDaemon(t *testing.T) {
 	}
 }
 
+func TestIntegrationDiscoverServersUsesConfigEnvTmpdir(t *testing.T) {
+	ctx := integrationContext(t)
+	tmp := shortTempDir(t)
+	env := append(testEnvironment(tmp), "TMUX_TMPDIR="+tmp)
+	cfg := tmux.Config{
+		Binary:     os.Getenv("TMUX_TEST_BINARY"),
+		SocketName: "cfg-env-probe",
+		ConfigFile: "/dev/null",
+		Env:        env,
+	}
+
+	server, err := tmux.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := server.NewSession(ctx, tmux.NewSessionOptions{Name: "p"}); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = server.Kill(context.Background()) })
+
+	found, err := tmux.DiscoverServers(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wantPath := server.Endpoint().String()
+	if !slices.ContainsFunc(found, func(s *tmux.Server) bool {
+		return s.Endpoint().String() == wantPath
+	}) {
+		t.Fatalf("server %s not discovered in %v", wantPath, found)
+	}
+}
+
 func staleDiscoverySocket(t *testing.T, path string) {
 	t.Helper()
 

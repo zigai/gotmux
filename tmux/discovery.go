@@ -62,7 +62,7 @@ func DiscoverSockets() ([]string, error) {
 // dialed again, and a daemon verified with the same binary is not probed again,
 // until a new socket file replaces it.
 func DiscoverServers(baseCfg Config) ([]*Server, error) {
-	candidates, err := socketCandidates()
+	candidates, err := socketCandidates(baseCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -240,19 +240,14 @@ func dial(ctx context.Context, path string) error {
 	return nil
 }
 
-func socketCandidates() ([]socketCandidate, error) {
+func socketCandidates(baseCfg Config) ([]socketCandidate, error) {
+	dirs, err := socketDirs(baseCfg)
+	if err != nil {
+		return nil, err
+	}
+
 	sockets := []socketCandidate{}
 	seen := map[string]bool{}
-
-	uid := os.Getuid()
-	dirs := []string{
-		filepath.Join(os.TempDir(), "tmux-"+strconv.Itoa(uid)),
-		filepath.Join(defaultSocketBase, "tmux-"+strconv.Itoa(uid)),
-	}
-
-	if tmpdir := os.Getenv("TMUX_TMPDIR"); tmpdir != "" {
-		dirs = append([]string{filepath.Join(tmpdir, "tmux-"+strconv.Itoa(uid))}, dirs...)
-	}
 
 	for _, dir := range dirs {
 		dir, err := filepath.Abs(dir)
@@ -287,4 +282,69 @@ func socketCandidates() ([]socketCandidate, error) {
 	}
 
 	return sockets, nil
+}
+
+func socketDirs(baseCfg Config) ([]string, error) {
+	uidDir := "tmux-" + strconv.Itoa(os.Getuid())
+
+	var baseDir string
+
+	tmuxDir, ok, err := envSocketDir(baseCfg, "TMUX_TMPDIR", uidDir, &baseDir)
+	if err != nil {
+		return nil, err
+	}
+
+	var dirs []string
+	if ok {
+		dirs = append(dirs, tmuxDir)
+		if baseCfg.Env != nil {
+			return dirs, nil
+		}
+	}
+
+	if baseCfg.Env == nil {
+		return append(
+			dirs,
+			filepath.Join(os.TempDir(), uidDir),
+			filepath.Join(defaultSocketBase, uidDir),
+		), nil
+	}
+
+	tmpDir, ok, err := envSocketDir(baseCfg, "TMPDIR", uidDir, &baseDir)
+	if err != nil {
+		return nil, err
+	}
+
+	if ok {
+		dirs = append(dirs, tmpDir)
+	}
+
+	return append(dirs, filepath.Join(defaultSocketBase, uidDir)), nil
+}
+
+func envSocketDir(
+	baseCfg Config,
+	key string,
+	uidDir string,
+	baseDir *string,
+) (string, bool, error) {
+	raw, ok, err := envLookup(baseCfg.Env, key)
+	if err != nil || !ok || raw == "" {
+		return "", false, err
+	}
+
+	if filepath.IsAbs(raw) {
+		return filepath.Join(raw, uidDir), true, nil
+	}
+
+	if *baseDir == "" {
+		wd, err := resolveBaseDir(baseCfg.Dir)
+		if err != nil {
+			return "", false, err
+		}
+
+		*baseDir = wd
+	}
+
+	return filepath.Join(resolveTempDir(*baseDir, raw), uidDir), true, nil
 }
