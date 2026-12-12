@@ -412,6 +412,10 @@ func selectEndpointTempDir(
 }
 
 func resolveBaseDir(dir string) (string, error) {
+	if strings.ContainsRune(dir, 0) {
+		return "", invalid("Dir")
+	}
+
 	if dir == "" {
 		wd, err := os.Getwd()
 		if err != nil {
@@ -460,6 +464,10 @@ func envLookup(env []string, key string) (string, bool, error) {
 }
 
 func resolveDir(dir string) (string, error) {
+	if strings.ContainsRune(dir, 0) {
+		return "", invalid("Dir")
+	}
+
 	var err error
 	if dir == "" {
 		dir, err = os.Getwd()
@@ -486,6 +494,14 @@ func resolveDir(dir string) (string, error) {
 }
 
 func validateRootConfig(cfg *Config) error {
+	if strings.ContainsRune(cfg.Binary, 0) {
+		return invalid("Binary")
+	}
+
+	if strings.ContainsRune(cfg.Dir, 0) {
+		return invalid("Dir")
+	}
+
 	if cfg.SocketPath != "" && cfg.SocketName != "" {
 		return invalid("choose SocketPath or SocketName")
 	}

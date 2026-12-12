@@ -69,7 +69,7 @@ type (
 // structured [Version] components. Leading "tmux " prefixes and whitespace are stripped.
 func ParseVersion(raw string) Version {
 	v := Version{Raw: raw, Major: 0, Minor: 0, Patch: "", Suffix: "", Recognized: false}
-	s := strings.TrimSpace(strings.TrimPrefix(raw, "tmux "))
+	s := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "tmux "))
 
 	if strings.EqualFold(s, "master") || strings.EqualFold(s, "next") {
 		v.Major = 3

@@ -202,6 +202,10 @@ func checkExecutable(p string, dir string) (string, error) {
 }
 
 func lookPath(name string, path string, dir string) (string, error) {
+	if strings.ContainsRune(name, 0) {
+		return "", invalid("Binary")
+	}
+
 	if strings.ContainsAny(name, "/\\") {
 		return checkExecutable(name, dir)
 	}

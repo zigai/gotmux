@@ -80,11 +80,24 @@ func TestNewValidation(t *testing.T) {
 		{Limits: Limits{InputBytes: 1<<40 + 1}},
 		{Limits: Limits{Concurrent: 1<<20 + 1}},
 		{SocketName: "../escape"},
+		{Binary: "tm\x00ux"},
+		{Dir: "/tmp/\x00x"},
 	} {
-		cfg.Binary = "/bin/sh"
+		if cfg.Binary == "" {
+			cfg.Binary = "/bin/sh"
+		}
+
 		if _, e := New(cfg); !errors.Is(e, ErrInvalidArgument) {
 			t.Errorf("config accepted or wrong classification: %v", e)
 		}
+	}
+
+	if _, err := ResolveEndpoint(Config{
+		SocketName: "s",
+		Env:        []string{"TMUX_TMPDIR=rel"},
+		Dir:        "/tmp/\x00x",
+	}); !errors.Is(err, ErrInvalidArgument) {
+		t.Errorf("ResolveEndpoint Dir with NUL: err=%v, want ErrInvalidArgument", err)
 	}
 }
 
@@ -304,6 +317,12 @@ func TestVersionGates(t *testing.T) {
 	v := ParseVersion("tmux 3.7c-vendor")
 	if v.Raw != "tmux 3.7c-vendor" || v.Suffix != "-vendor" || v.Recognized {
 		t.Fatal(v)
+	}
+
+	spaced := ParseVersion("  tmux 3.6  ")
+	if spaced.Raw != "  tmux 3.6  " || spaced.Major != 3 || spaced.Minor != 6 ||
+		!spaced.Recognized {
+		t.Fatalf("ParseVersion(%q) = %+v, want 3.6 recognized", spaced.Raw, spaced)
 	}
 }
 
@@ -547,6 +566,17 @@ func TestErrorRedactionAndEffects(t *testing.T) {
 	var op *OperationError
 	if !errors.As(wrapped, &op) || op.Outcome.Effect != EffectUnknown {
 		t.Fatal(wrapped)
+	}
+
+	if msg := (&OperationError{}).Error(); msg == "" {
+		t.Fatal("zero OperationError formatted empty string")
+	}
+
+	if msg := (&OperationError{Operation: "Server.Ping"}).Error(); !strings.Contains(
+		msg,
+		"Server.Ping",
+	) {
+		t.Fatalf("OperationError with nil Err = %q, want operation name", msg)
 	}
 }
 

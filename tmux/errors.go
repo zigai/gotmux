@@ -200,6 +200,18 @@ func (e Effect) String() string {
 }
 
 func (oe *OperationError) Error() string {
+	if oe == nil {
+		return "tmux: <nil>"
+	}
+
+	if oe.Err == nil {
+		if oe.Operation == "" {
+			return "tmux: operation failed"
+		}
+
+		return "tmux: " + oe.Operation
+	}
+
 	return fmt.Sprintf("tmux: %s: %s", oe.Operation, strings.TrimPrefix(oe.Err.Error(), "tmux: "))
 }
 func (oe *OperationError) Unwrap() error { return oe.Err }
