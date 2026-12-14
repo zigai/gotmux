@@ -122,7 +122,7 @@ func scanFrameUint(b []byte) (uint64, []byte, bool) {
 			return 0, nil, false
 		}
 
-		val = val*10 + digit //nolint:mnd // base 10 conversion
+		val = val*10 + digit
 		digits++
 		i++
 	}

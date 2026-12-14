@@ -199,7 +199,7 @@ func parsePositiveDigits(s string) (int, bool) {
 			return 0, false
 		}
 
-		val = val*10 + int(c-'0') //nolint:mnd // base 10 conversion
+		val = val*10 + int(c-'0')
 	}
 
 	return val, true

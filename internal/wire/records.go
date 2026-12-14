@@ -367,7 +367,7 @@ func scanDecimalWire(data []byte, start int, maxVal int64) (int64, int, bool, er
 			return 0, pos + 1, false, ErrRecord
 		}
 
-		value = value*10 + digit //nolint:mnd // base 10 conversion
+		value = value*10 + digit
 	}
 
 	return 0, 0, false, nil
@@ -459,7 +459,7 @@ func parseDecimalBytes(data []byte, start int, maxVal int64) (int64, int, error)
 			return 0, pos, ErrRecord
 		}
 
-		value = value*10 + digit //nolint:mnd // base 10 conversion
+		value = value*10 + digit
 	}
 
 	return 0, len(data), ErrRecord
@@ -843,7 +843,7 @@ func decimalFrom(r Reader, ch byte, maxBytes int64) (int64, int64, error) {
 			return 0, count, ErrRecord
 		}
 
-		value = value*10 + digit //nolint:mnd // base 10 conversion
+		value = value*10 + digit
 
 		next, err := r.ReadByte()
 		if err != nil {

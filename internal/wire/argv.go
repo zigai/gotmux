@@ -179,7 +179,6 @@ func isSafeQuoteByte(b byte) bool {
 }
 
 func writeOctalEscape(w io.Writer, b byte) error {
-	//nolint:mnd // octal digit bit-shift constants
 	esc := [4]byte{'\\', '0' + (b >> 6), '0' + ((b >> 3) & 7), '0' + (b & 7)}
 	_, err := w.Write(esc[:])
 
