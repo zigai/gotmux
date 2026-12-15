@@ -144,6 +144,8 @@ type Connection struct {
 	ready         chan error
 	done          chan struct{}
 	//exhaustruct:optional
+	startupCommand string
+	//exhaustruct:optional
 	clientPID int
 	//exhaustruct:optional
 	work        sync.WaitGroup
@@ -272,6 +274,8 @@ func (s *Server) OpenControlNewSession(
 	connCtx, cancel := context.WithCancelCause(ctx)
 
 	c := newConnection(s, opts.Control, cancel)
+	c.startupCommand = "new-session"
+
 	if err = s.setupControlProcess(connCtx, c, args, cancel); err != nil {
 		return nil, Session{}, opError("Server.OpenControlNewSession", err)
 	}
@@ -534,6 +538,14 @@ func (c *Connection) closedError() error {
 	defer c.mu.Unlock()
 
 	if c.closed {
+		if c.terminal == nil {
+			return ErrClosed
+		}
+
+		if errors.Is(c.terminal, ErrClosed) {
+			return c.terminal
+		}
+
 		return errors.Join(ErrClosed, c.terminal)
 	}
 
@@ -854,6 +866,20 @@ func (s *Server) controlNewSessionArgs(
 	return append(s.controlRootArgs(opts.Control), args...), nil
 }
 
+func controlEnv(env []string) []string {
+	filtered := make([]string, 0, len(env))
+	for _, entry := range env {
+		key, _, _ := strings.Cut(entry, "=")
+		if key == "TMUX" || key == "TMUX_PANE" {
+			continue
+		}
+
+		filtered = append(filtered, entry)
+	}
+
+	return filtered
+}
+
 func (s *Server) setupControlProcess(
 	connCtx context.Context,
 	c *Connection,
@@ -861,6 +887,7 @@ func (s *Server) setupControlProcess(
 	cancel context.CancelCauseFunc,
 ) error {
 	c.cmd = s.runner.internalCommand(connCtx, args)
+	c.cmd.Env = controlEnv(c.cmd.Env)
 
 	if c.opts.NoEcho {
 		master, slave, err := openPTY()
@@ -1027,6 +1054,7 @@ func (s *Server) openControl(
 
 	connCtx, cancel := context.WithCancelCause(lifeCtx)
 	c := newConnection(s, opts, cancel)
+	c.startupCommand = "attach-session"
 
 	if err = s.setupControlProcess(connCtx, c, args, cancel); err != nil {
 		return nil, opError("Server.OpenControl", err)
@@ -1103,6 +1131,27 @@ func (c *Connection) reportExit(waitErr error) {
 	}
 }
 
+func (c *Connection) decorateStartupError(err error, closeErr error) error {
+	if c.diagnostics != nil {
+		diag := c.diagnostics.Bytes()
+		if cmdErr, ok := errors.AsType[*CommandError](err); ok &&
+			len(cmdErr.Result.Stderr) == 0 &&
+			len(diag) > 0 {
+			cmdErr.Result.Stderr = diag
+		}
+
+		if klass := classifyStderr(diag); klass != nil && !errors.Is(err, klass) {
+			err = errors.Join(klass, err)
+		}
+	}
+
+	if closeErr != nil && !errors.Is(err, closeErr) {
+		return errors.Join(err, closeErr)
+	}
+
+	return err
+}
+
 func (c *Connection) awaitReady(ctx context.Context) error {
 	select {
 	case err := <-c.ready:
@@ -1110,13 +1159,7 @@ func (c *Connection) awaitReady(ctx context.Context) error {
 			c.stop(err, false)
 			closeErr := c.Close()
 
-			if c.diagnostics != nil {
-				if klass := classifyStderr(c.diagnostics.Bytes()); klass != nil {
-					err = errors.Join(klass, err)
-				}
-			}
-
-			return errors.Join(err, closeErr)
+			return c.decorateStartupError(err, closeErr)
 		}
 
 		return nil

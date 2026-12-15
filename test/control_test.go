@@ -6,7 +6,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -370,5 +373,101 @@ func TestIntegrationEventStreamDeliversExitBeforeClose(t *testing.T) {
 
 	if len(names) == 0 || names[len(names)-1] != "exit" {
 		t.Fatalf("events before close = %q, want them to end with exit", names)
+	}
+}
+
+func TestIntegrationOpenControlIgnoresAmbientTMUXWithEmptyTTYPane(t *testing.T) {
+	server, session, ctx := apiFixture(t)
+
+	splitCmd, err := tmux.NewCommand("split-window", "-d", "-t", string(session.ID()), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := server.Run(ctx, splitCmd); err != nil {
+		t.Fatalf("create empty-tty pane: %v", err)
+	}
+
+	info, err := server.Info(ctx)
+	if err != nil {
+		t.Fatalf("query server info: %v", err)
+	}
+
+	var env []string
+
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if key == "TMUX" || key == "TMUX_PANE" {
+			continue
+		}
+
+		env = append(env, entry)
+	}
+
+	env = append(
+		env,
+		fmt.Sprintf(
+			"TMUX=%s,%d,%s",
+			server.Endpoint().String(),
+			info.Identity.PID,
+			strings.TrimPrefix(string(session.ID()), "$"),
+		),
+		"TMUX_PANE=%0",
+	)
+
+	nested, err := tmux.New(tmux.Config{
+		SocketPath: server.Endpoint().String(),
+		ConfigFile: "/dev/null",
+		Env:        env,
+	})
+	if err != nil {
+		t.Fatalf("create nested server handle: %v", err)
+	}
+
+	conn, err := nested.OpenControl(ctx, session.ID(), tmux.ControlOptions{})
+	if err != nil {
+		t.Fatalf("OpenControl with ambient TMUX and empty-tty pane failed: %v", err)
+	}
+
+	closeOnCleanup(t, conn)
+
+	created, createdSession, err := nested.OpenControlNewSession(
+		ctx,
+		tmux.ControlNewSessionOptions{Name: "nested-control"},
+	)
+	if err != nil {
+		t.Fatalf("OpenControlNewSession with ambient TMUX and empty-tty pane failed: %v", err)
+	}
+
+	closeOnCleanup(t, created)
+	t.Cleanup(func() { _ = createdSession.Kill(context.Background()) })
+}
+
+func TestIntegrationOpenControlStartupErrorIncludesStderr(t *testing.T) {
+	server, _, ctx := apiFixture(t)
+
+	_, err := server.OpenControl(ctx, "$999", tmux.ControlOptions{})
+	if !errors.Is(err, tmux.ErrNotFound) {
+		t.Fatalf("missing session error = %v, want ErrNotFound", err)
+	}
+
+	cmdErr, ok := errors.AsType[*tmux.CommandError](err)
+	if !ok {
+		t.Fatalf("missing session error = %T (%v), want *tmux.CommandError", err, err)
+	}
+
+	if cmdErr.Command != "attach-session" {
+		t.Fatalf("CommandError.Command = %q, want attach-session", cmdErr.Command)
+	}
+
+	if !strings.Contains(string(cmdErr.Result.Stderr), "can't find session") {
+		t.Fatalf(
+			"CommandError.Result.Stderr = %q, want session-not-found text",
+			cmdErr.Result.Stderr,
+		)
+	}
+
+	if strings.Count(err.Error(), "tmux: closed") > 1 {
+		t.Fatalf("error repeated tmux: closed: %v", err)
 	}
 }

@@ -256,6 +256,19 @@ func (c *Connection) performStartupHandshake(ctx context.Context, nonce string) 
 	)
 	if err == nil {
 		err = c.verifyStartup(result.Stdout)
+	} else {
+		cmdName := c.startupCommand
+		if cmdName == "" {
+			cmdName = "attach-session"
+		}
+
+		err = &CommandError{
+			Command: cmdName,
+			Result:  cloneResult(result),
+			Outcome: Outcome{Effect: EffectUnknown, Steps: nil, Created: nil},
+			Timeout: contextSource(ctx.Done(), err),
+			Err:     err,
+		}
 	}
 
 	c.ready <- err
