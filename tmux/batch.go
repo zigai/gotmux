@@ -10,10 +10,11 @@ import (
 )
 
 // Batch collects typed mutations for one [Server] and executes them in order in a single
-// tmux command list (one subprocess, or one control-mode request). When any added handle
-// carries a verified daemon, client, pane, or window-link identity (or [Batch.GuardServer],
-// [Batch.GuardPane], or [Batch.GuardClientWritable] is called), [Batch.Run] guards the
-// entire batch against server restart or target reuse before running the first command.
+// tmux command list (one subprocess, or one control-mode request), or in several when one
+// would exceed tmux's 16 KiB client message limit. When any added handle carries a verified
+// daemon, client, pane, or window-link identity (or [Batch.GuardServer], [Batch.GuardPane],
+// or [Batch.GuardClientWritable] is called), [Batch.Run] guards every command list against
+// server restart or target reuse before running its first command.
 //
 // tmux executes commands sequentially without transactional rollback: if command N fails,
 // commands 0 through N-1 remain in effect.
@@ -824,7 +825,66 @@ func (b *Batch) RemoveSessionEnvironment(session Session, name string) *Batch {
 	return b.changeEnv([]string{"-t", session.h.id}, name, "", "-r")
 }
 
-// Run executes all queued mutations in a single tmux round trip.
+// SetHook queues installing commands at index of the named hook in scope (set-hook).
+func (b *Batch) SetHook(scope HookScope, name string, index int, commands CommandSequence) *Batch {
+	if !b.addHookScope(scope) {
+		return b
+	}
+
+	node, err := scope.setNode(name, index, commands)
+	if err != nil {
+		b.fail(err)
+
+		return b
+	}
+
+	b.nodes = append(b.nodes, node)
+
+	return b
+}
+
+// UnsetHook queues removing index of the named hook in scope (set-hook -u).
+func (b *Batch) UnsetHook(scope HookScope, name string, index int) *Batch {
+	if !b.addHookScope(scope) {
+		return b
+	}
+
+	node, err := scope.unsetNode(name, index)
+	if err != nil {
+		b.fail(err)
+
+		return b
+	}
+
+	b.nodes = append(b.nodes, node)
+
+	return b
+}
+
+func (b *Batch) addHookScope(scope HookScope) bool {
+	if scope.target.h.server != nil {
+		return b.addHandle(scope.target.h)
+	}
+
+	if !b.ready() {
+		return false
+	}
+
+	if scope.target.server == nil || scope.target.server.endpoint != b.server.endpoint {
+		b.fail(ErrInvalidHandle)
+
+		return false
+	}
+
+	return true
+}
+
+// Run executes all queued mutations in order, in as few tmux command lists as tmux's
+// 16 KiB client message limit allows. Every command list carries the batch's guards; a
+// batch that needs more than one is also pinned to the daemon that answers first.
+//
+// tmux stops a command list at its first failure, and command lists that already ran
+// keep their effects. A failure's [Outcome] reports each queued command in Steps.
 func (b *Batch) Run(ctx context.Context) error {
 	const label = "Batch.Run"
 
@@ -846,39 +906,180 @@ func (b *Batch) Run(ctx context.Context) error {
 		return nil
 	}
 
-	if !b.hasWriteBuffer || b.writeBufferIdx == len(b.nodes)-1 {
-		p := plan{nodes: slices.Clone(b.nodes), mode: replyEmpty, allowStart: false}
-		_, err = b.server.execute(opCtx, op, p, b.guard, b.input)
-
+	parts, err := b.parts(opCtx, op)
+	if err != nil {
 		return opError(label, err)
 	}
 
-	return opError(label, b.runSplitWriteBuffer(opCtx, op))
+	steps := make([]StepOutcome, len(b.nodes))
+	for i := range steps {
+		steps[i] = StepOutcome{Index: i, Effect: EffectNotSent}
+	}
+
+	for _, part := range parts {
+		p := plan{nodes: slices.Clone(part.nodes), mode: replyEmpty, allowStart: false}
+		if _, err := b.server.execute(opCtx, op, p, part.guard, part.input); err != nil {
+			return batchError(label, err, part, steps)
+		}
+
+		for i := range part.nodes {
+			steps[part.start+i].Effect = EffectConfirmed
+		}
+	}
+
+	return nil
 }
 
-func (b *Batch) runSplitWriteBuffer(ctx context.Context, op *operation) error {
+type batchPart struct {
+	start int
+	nodes []wireNode
+	guard *guard
+	input []byte
+}
+
+func (b *Batch) parts(ctx context.Context, op *operation) ([]batchPart, error) {
+	if !b.hasWriteBuffer || b.writeBufferIdx == len(b.nodes)-1 {
+		return b.chunk(
+			ctx,
+			op,
+			[]batchPart{{start: 0, nodes: b.nodes, guard: b.guard, input: b.input}},
+		)
+	}
+
 	step1Guard, step2Guard, err := b.splitWriteBufferGuards(ctx, op)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	first := plan{
-		nodes:      slices.Clone(b.nodes[:b.writeBufferIdx+1]),
-		mode:       replyEmpty,
-		allowStart: false,
-	}
-	if _, err := b.server.execute(ctx, op, first, step1Guard, b.input); err != nil {
-		return err
+	split := b.writeBufferIdx + 1
+
+	return b.chunk(ctx, op, []batchPart{
+		{start: 0, nodes: b.nodes[:split], guard: step1Guard, input: b.input},
+		{start: split, nodes: b.nodes[split:], guard: step2Guard, input: nil},
+	})
+}
+
+func (b *Batch) chunk(ctx context.Context, op *operation, phases []batchPart) ([]batchPart, error) {
+	if b.server.conn != nil {
+		return phases, nil
 	}
 
-	rest := plan{
-		nodes:      slices.Clone(b.nodes[b.writeBufferIdx+1:]),
-		mode:       replyEmpty,
-		allowStart: false,
+	parts, err := chunkPhases(b.server, phases)
+	if err != nil {
+		return nil, err
 	}
-	_, err = b.server.execute(ctx, op, rest, step2Guard, nil)
 
-	return err
+	if len(parts) == 1 {
+		return parts, nil
+	}
+
+	if !guardsIdentity(parts) {
+		info, err := b.server.verifiedInfo(ctx, op)
+		if err != nil {
+			return nil, err
+		}
+
+		for i := range phases {
+			phases[i].guard = withIdentity(b.server.effectiveGuard(phases[i].guard), info.Identity)
+		}
+
+		if parts, err = chunkPhases(b.server, phases); err != nil {
+			return nil, err
+		}
+	}
+
+	return parts, checkPartsInput(op, parts)
+}
+
+func chunkPhases(s *Server, phases []batchPart) ([]batchPart, error) {
+	var parts []batchPart
+
+	for _, phase := range phases {
+		g := s.effectiveGuard(phase.guard)
+
+		chunks, err := chunkWireNodes(g, phase.nodes)
+		if err != nil {
+			return nil, err
+		}
+
+		start := phase.start
+		for i, nodes := range chunks {
+			part := batchPart{start: start, nodes: nodes, guard: g, input: nil}
+			if i == len(chunks)-1 {
+				part.input = phase.input
+			}
+
+			parts = append(parts, part)
+			start += len(nodes)
+		}
+	}
+
+	return parts, nil
+}
+
+func guardsIdentity(parts []batchPart) bool {
+	for _, part := range parts {
+		if part.guard == nil || part.guard.versionOnly {
+			return false
+		}
+	}
+
+	return true
+}
+
+func withIdentity(g *guard, id ServerIdentity) *guard {
+	if g == nil {
+		return newGuard(id)
+	}
+
+	if !g.versionOnly {
+		return g
+	}
+
+	return &guard{
+		identity:    id,
+		versionOnly: false,
+		links:       slices.Clone(g.links),
+		clients:     slices.Clone(g.clients),
+		panes:       slices.Clone(g.panes),
+	}
+}
+
+func checkPartsInput(op *operation, parts []batchPart) error {
+	total := int64(0)
+
+	for _, part := range parts {
+		size, err := commandSize(part.guard, part.nodes)
+		if err != nil {
+			return err
+		}
+
+		total += int64(size.bytes) + int64(len(part.input))
+	}
+
+	if total > op.input {
+		return ErrInputLimit
+	}
+
+	return nil
+}
+
+func batchError(label string, err error, part batchPart, steps []StepOutcome) error {
+	outcome := outcomeOf(err)
+	for i := range part.nodes {
+		steps[part.start+i].Effect = outcome.Effect
+	}
+
+	aggregate := outcome.Effect
+	if part.start > 0 && aggregate == EffectNotSent {
+		aggregate = EffectUnknown
+	}
+
+	return &OperationError{
+		Operation: label,
+		Outcome:   Outcome{Effect: aggregate, Steps: steps, Created: nil},
+		Err:       err,
+	}
 }
 
 func (b *Batch) splitWriteBufferGuards(

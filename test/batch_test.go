@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -615,4 +616,233 @@ func TestIntegrationReviewRegressions(t *testing.T) {
 			t.Fatalf("CapturePanes(canceled) err = %v, want context.Canceled", err)
 		}
 	})
+}
+
+func batchUserOptions(count int) ([]string, map[string]string) {
+	names := make([]string, count)
+	values := make(map[string]string, count)
+
+	for i := range names {
+		names[i] = "@batch_chunk_" + strconv.Itoa(i)
+		values[names[i]] = strings.Repeat(strconv.Itoa(i%10), 100)
+	}
+
+	return names, values
+}
+
+func assertServerUserOptions(
+	t *testing.T,
+	ctx context.Context,
+	srv *tmux.Server,
+	names []string,
+	values map[string]string,
+) {
+	t.Helper()
+
+	read, err := srv.Read(ctx, tmux.ReadRequest{ServerUserOptions: names})
+	if err != nil {
+		t.Fatalf("Server.Read: %v", err)
+	}
+
+	for _, name := range names {
+		want, set := values[name]
+		got, ok := read.ServerUserOptions[name].Get()
+
+		if ok != set || got != want {
+			t.Fatalf("%s = (%q, %v), want (%q, %v)", name, got, ok, want, set)
+		}
+	}
+}
+
+func TestIntegrationBatchSplitsAtClientMessageLimit(t *testing.T) {
+	t.Parallel()
+
+	srv, _, ctx := apiFixture(t)
+	names, values := batchUserOptions(300)
+
+	batch := srv.Batch()
+	for _, name := range names {
+		batch.SetServerUserOption(name, values[name])
+	}
+
+	if err := batch.Run(ctx); err != nil {
+		t.Fatalf("Batch.Run: %v", err)
+	}
+
+	assertServerUserOptions(t, ctx, srv, names, values)
+}
+
+func TestIntegrationBatchSplitKeepsWriteBufferInput(t *testing.T) {
+	t.Parallel()
+
+	srv, sess, ctx := apiFixture(t)
+	names, values := batchUserOptions(300)
+
+	buf, err := tmux.NamedBuffer("batch-chunks")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	payload := []byte("payload\x00with\nbytes")
+	batch := srv.Batch().GuardServer(sess.ServerIdentity())
+
+	for i, name := range names {
+		if i == len(names)/2 {
+			batch.WriteBuffer(buf, payload)
+		}
+
+		batch.SetServerUserOption(name, values[name])
+	}
+
+	if err := batch.Run(ctx); err != nil {
+		t.Fatalf("Batch.Run: %v", err)
+	}
+
+	assertServerUserOptions(t, ctx, srv, names, values)
+
+	got, err := srv.ReadBuffer(ctx, buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("buffer = %q, want %q", got, payload)
+	}
+}
+
+func TestIntegrationBatchRejectsCommandOverClientMessageLimit(t *testing.T) {
+	t.Parallel()
+
+	srv, _, ctx := apiFixture(t)
+
+	err := srv.Batch().
+		SetServerUserOption("@batch_small", "set").
+		SetServerUserOption("@batch_huge", strings.Repeat("x", 17<<10)).
+		Run(ctx)
+	if !errors.Is(err, tmux.ErrInputLimit) {
+		t.Fatalf("Batch.Run error = %v, want ErrInputLimit", err)
+	}
+
+	opErr, ok := errors.AsType[*tmux.OperationError](err)
+	if !ok || opErr.Outcome.Effect != tmux.EffectNotSent {
+		t.Fatalf("outcome = %+v, want not sent", err)
+	}
+
+	assertServerUserOptions(t, ctx, srv, []string{"@batch_small", "@batch_huge"}, nil)
+}
+
+func TestIntegrationBatchFailureInLaterCommandListKeepsEarlierEffects(t *testing.T) {
+	t.Parallel()
+
+	srv, _, ctx := apiFixture(t)
+	names, values := batchUserOptions(300)
+
+	batch := srv.Batch()
+	for _, name := range names {
+		batch.SetServerUserOption(name, values[name])
+	}
+
+	batch.SetGlobalWindowOption(
+		"mode-keys",
+		tmux.SetOptionOptions{Value: tmux.PresentValue("bogus")},
+	)
+	batch.SetServerUserOption("@batch_after_failure", "never")
+
+	err := batch.Run(ctx)
+
+	opErr, ok := errors.AsType[*tmux.OperationError](err)
+	if !ok {
+		t.Fatalf("Batch.Run error = %v, want OperationError", err)
+	}
+
+	steps := opErr.Outcome.Steps
+	if len(steps) != len(names)+2 {
+		t.Fatalf("steps = %d, want %d", len(steps), len(names)+2)
+	}
+
+	if steps[0].Effect != tmux.EffectConfirmed {
+		t.Fatalf("first step = %v, want confirmed", steps[0].Effect)
+	}
+
+	if failed := steps[len(names)].Effect; failed == tmux.EffectConfirmed ||
+		failed == tmux.EffectNotSent {
+		t.Fatalf("failing step = %v, want rejected or unknown", failed)
+	}
+
+	if opErr.Outcome.Effect == tmux.EffectNotSent || opErr.Outcome.Effect == tmux.EffectConfirmed {
+		t.Fatalf("aggregate = %v, want a partial outcome", opErr.Outcome.Effect)
+	}
+
+	var applied []string
+
+	for i, name := range names {
+		if steps[i].Effect == tmux.EffectConfirmed {
+			applied = append(applied, name)
+		}
+	}
+
+	if len(applied) == 0 || len(applied) == len(names) {
+		t.Fatalf(
+			"confirmed %d of %d options, want an earlier command list only",
+			len(applied),
+			len(names),
+		)
+	}
+
+	assertServerUserOptions(t, ctx, srv, applied, values)
+	assertServerUserOptions(t, ctx, srv, []string{"@batch_after_failure"}, nil)
+}
+
+func TestIntegrationBatchHooks(t *testing.T) {
+	t.Parallel()
+
+	srv, session, ctx := apiFixture(t)
+
+	command := testCommand(t, "set-option", "-t", string(session.ID()), "@batch-hook", "fired")
+
+	const hook = "after-rename-window"
+	if err := srv.Batch().
+		SetHook(session.Hooks(), hook, 0, testSequence(t, command)).
+		Run(ctx); err != nil {
+		t.Fatalf("Batch.Run SetHook: %v", err)
+	}
+
+	assertHook(t, ctx, session, hook, true, command)
+
+	links, err := session.Windows(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := links[0].Window().Rename(ctx, "renamed"); err != nil {
+		t.Fatal(err)
+	}
+
+	assertUserOption(t, ctx, session, "@batch-hook", "fired")
+
+	if err := srv.Batch().UnsetHook(session.Hooks(), hook, 0).Run(ctx); err != nil {
+		t.Fatalf("Batch.Run UnsetHook: %v", err)
+	}
+
+	assertHook(t, ctx, session, hook, false, command)
+
+	err = srv.Batch().SetHook(session.Hooks(), hook, -1, testSequence(t, command)).Run(ctx)
+	if err == nil {
+		t.Fatal("negative hook index was accepted")
+	}
+
+	if err := srv.Batch().
+		SetHook(srv.GlobalHooks(), "pane-exited", 3, testSequence(t, command)).
+		Run(ctx); err != nil {
+		t.Fatalf("Batch.Run global SetHook: %v", err)
+	}
+
+	hooks, err := srv.GlobalHooks().ListFiltered(ctx, "pane-exited")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !slices.ContainsFunc(hooks, func(h tmux.HookInfo) bool { return h.Index == 3 }) {
+		t.Fatalf("global hook index 3 missing: %+v", hooks)
+	}
 }

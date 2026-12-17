@@ -202,8 +202,9 @@ func (h HookScope) Set(
 	index int,
 	commands CommandSequence,
 ) error {
-	if !validFormatName(name) || index < 0 || index > 1<<30 || len(commands.commands) == 0 {
-		return opError("HookScope.Set", invalid("hook name/index/commands"))
+	node, err := h.setNode(name, index, commands)
+	if err != nil {
+		return opError("HookScope.Set", err)
 	}
 
 	opCtx, op, g, err := h.target.prepare(ctx)
@@ -212,10 +213,6 @@ func (h HookScope) Set(
 	}
 	defer op.close()
 
-	node := leaf(
-		command("set-hook", append(h.target.args(), "--", name+"["+strconv.Itoa(index)+"]")...),
-	)
-	node.args = append(node.args, wireArg{text: "", nested: commands.nodes()})
 	_, err = h.target.server.execute(
 		opCtx,
 		op,
@@ -229,8 +226,9 @@ func (h HookScope) Set(
 
 // Unset removes the hook installed at the specified event name and index slot.
 func (h HookScope) Unset(ctx context.Context, name string, index int) error {
-	if !validFormatName(name) || index < 0 || index > 1<<30 {
-		return opError("HookScope.Unset", invalid("hook name/index"))
+	node, err := h.unsetNode(name, index)
+	if err != nil {
+		return opError("HookScope.Unset", err)
 	}
 
 	opCtx, op, g, err := h.target.prepare(ctx)
@@ -239,10 +237,35 @@ func (h HookScope) Unset(ctx context.Context, name string, index int) error {
 	}
 	defer op.close()
 
-	args := append(h.target.args(), "-u", "--", name+"["+strconv.Itoa(index)+"]")
-	_, err = h.target.server.execute(opCtx, op, emptyPlan(command("set-hook", args...)), g, nil)
+	p := plan{nodes: []wireNode{node}, mode: replyEmpty, allowStart: false}
+	_, err = h.target.server.execute(opCtx, op, p, g, nil)
 
 	return opError("HookScope.Unset", err)
+}
+
+func (h HookScope) setNode(name string, index int, commands CommandSequence) (wireNode, error) {
+	if !validFormatName(name) || index < 0 || index > 1<<30 || len(commands.commands) == 0 {
+		return wireNode{}, invalid("hook name/index/commands")
+	}
+
+	node := leaf(command("set-hook", append(h.target.args(), "--", hookSlot(name, index))...))
+	node.args = append(node.args, wireArg{text: "", nested: commands.nodes()})
+
+	return node, nil
+}
+
+func (h HookScope) unsetNode(name string, index int) (wireNode, error) {
+	if !validFormatName(name) || index < 0 || index > 1<<30 {
+		return wireNode{}, invalid("hook name/index")
+	}
+
+	return leaf(
+		command("set-hook", append(h.target.args(), "-u", "--", hookSlot(name, index))...),
+	), nil
+}
+
+func hookSlot(name string, index int) string {
+	return name + "[" + strconv.Itoa(index) + "]"
 }
 
 // SetWhole replaces all commands on the named hook event in this scope.

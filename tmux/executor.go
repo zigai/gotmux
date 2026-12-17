@@ -270,15 +270,20 @@ func (s *Server) checkInputLimit(
 }
 
 func (s *Server) resolveGuard(p plan, g *guard) (*guard, plan) {
-	if s.bound != nil && g == nil {
-		g = newGuard(*s.bound)
-	}
-
+	g = s.effectiveGuard(g)
 	if g != nil {
 		p = g.wrap(p)
 	}
 
 	return g, p
+}
+
+func (s *Server) effectiveGuard(g *guard) *guard {
+	if s.bound != nil && g == nil {
+		return newGuard(*s.bound)
+	}
+
+	return g
 }
 
 func (s *Server) dispatchPlan(
