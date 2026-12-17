@@ -5,10 +5,8 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
-	"io"
 	"os/exec"
 	"slices"
-	"strings"
 	"sync"
 
 	"github.com/zigai/gotmux/internal/wire"
@@ -21,10 +19,6 @@ const (
 	captureTitle        = "pane:"
 	captureBody         = "body\n"
 	captureEnd          = "end\n"
-
-	// tmux refuses a client command whose arguments exceed its 16 KiB message size.
-	captureCommandBytes   = 12 << 10
-	captureSeparatorBytes = len(" ; ")
 )
 
 // PaneCapture is one pane's result from [Server.CapturePanes].
@@ -361,129 +355,7 @@ func (b captureBatch) nodes(panes []Pane, opts CaptureOptions) ([]wireNode, erro
 }
 
 func captureChunks(g *guard, nodes []wireNode) ([][]wireNode, error) {
-	return chunkWireNodes(g, nodes, captureCommandBytes)
-}
-
-func chunkWireNodes(g *guard, nodes []wireNode, limit int) ([][]wireNode, error) {
-	base, err := commandBytes(g, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	depth := guardNestingDepth(g)
-
-	var chunks [][]wireNode
-
-	start, size := 0, base
-
-	for i, node := range nodes {
-		cost, err := nodeChunkCost(depth, node, limit)
-		if err != nil {
-			return nil, err
-		}
-
-		if base+cost > limit {
-			return nil, ErrInputLimit
-		}
-
-		if size+cost > limit {
-			chunks = append(chunks, nodes[start:i])
-			start, size = i, base
-		}
-
-		size += cost
-	}
-
-	if start < len(nodes) {
-		chunks = append(chunks, nodes[start:])
-	}
-
-	return chunks, nil
-}
-
-func guardNestingDepth(g *guard) int {
-	if g == nil {
-		return 0
-	}
-
-	return 1 + len(g.links) + len(g.clients) + len(g.panes)
-}
-
-func nodeChunkCost(depth int, node wireNode, limit int) (int, error) {
-	if depth == 0 {
-		return unguardedNodeArgvBytes(node, limit)
-	}
-
-	c := wire.Counter{Limit: int64(limit), N: 0, Err: nil}
-
-	var w io.Writer = &c
-	for range depth - 1 {
-		w = wire.QuoteWriter{W: w}
-	}
-
-	if err := writeNode(w, node); err != nil {
-		if errors.Is(err, wire.ErrEncodedSizeLimit) {
-			return 0, ErrInputLimit
-		}
-
-		return 0, err
-	}
-
-	// Each additional node in a guarded command list is preceded by " ; ", plus at most one
-	// trailing-semicolon escape byte in the outer argv element.
-	return int(c.N) + captureSeparatorBytes + 1, nil
-}
-
-func unguardedNodeArgvBytes(node wireNode, limit int) (int, error) {
-	total := len(node.name) + 1
-
-	for _, a := range node.args {
-		if a.nested == nil {
-			n := len(a.text)
-			if strings.HasSuffix(a.text, ";") {
-				n++
-			}
-
-			total += n + 1
-
-			continue
-		}
-
-		c := wire.Counter{Limit: int64(limit), N: 0, Err: nil}
-		if err := writeNodes(&c, a.nested); err != nil {
-			if errors.Is(err, wire.ErrEncodedSizeLimit) {
-				return 0, ErrInputLimit
-			}
-
-			return 0, err
-		}
-
-		const nestedArgOverhead = 2
-
-		total += int(c.N) + nestedArgOverhead
-	}
-
-	// Separator argv element ";" plus NUL terminator.
-	return total + len(";") + 1, nil
-}
-
-func commandBytes(g *guard, nodes []wireNode) (int, error) {
-	p := plan{nodes: nodes, mode: replyRaw, allowStart: false}
-	if g != nil {
-		p = g.wrap(p)
-	}
-
-	args, err := p.argv()
-	if err != nil {
-		return 0, err
-	}
-
-	size := 0
-	for _, arg := range args {
-		size += len(arg) + 1
-	}
-
-	return size, nil
+	return chunkWireNodes(g, nodes)
 }
 
 func (b captureBatch) captures(

@@ -330,13 +330,13 @@ func TestCaptureChunksFitTheCommandLimit(t *testing.T) {
 			var joined []wireNode
 
 			for i, chunk := range chunks {
-				size, err := commandBytes(g, chunk)
+				size, err := commandSize(g, chunk)
 				if err != nil {
 					t.Fatal(err)
 				}
 
-				if size > captureCommandBytes {
-					t.Errorf("chunk %d is %d bytes, limit %d", i, size, captureCommandBytes)
+				if !size.fits() {
+					t.Errorf("chunk %d is %+v, over the client command limits", i, size)
 				}
 
 				joined = append(joined, chunk...)

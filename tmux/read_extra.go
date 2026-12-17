@@ -19,6 +19,10 @@ const (
 
 const readFollowUpReserve = 512
 
+func followUpReserve() commandCost {
+	return commandCost{bytes: readFollowUpReserve, args: 0}
+}
+
 type (
 	rawSectionKind uint8
 
@@ -442,12 +446,12 @@ func (s *Server) splitReadChunks(
 	probed := s.lifetime == nil
 	fullPlan := buildReadPlanSections(probed, requests, rawSections, rawBoundary)
 
-	fullSize, err := commandBytes(g, fullPlan.nodes)
+	fullSize, err := commandSize(g, fullPlan.nodes)
 	if err != nil {
 		return readPlanChunks{}, err
 	}
 
-	if fullSize <= captureCommandBytes {
+	if fullSize.fits() {
 		return readPlanChunks{
 			firstRequests: requests,
 			extraRequests: nil,
@@ -491,7 +495,7 @@ func splitReadRawPart(
 ) (readPlanChunks, error) {
 	rawBoundaryNode := leaf(command("display-message", "-p", rawBoundary))
 
-	followUpBoundaryCost, err := nodeChunkCost(1, rawBoundaryNode, captureCommandBytes)
+	followUpBoundaryCost, err := nodeChunkCost(1, rawBoundaryNode)
 	if err != nil {
 		return readPlanChunks{}, err
 	}
@@ -510,7 +514,7 @@ func splitReadRawPart(
 		}, nil
 	}
 
-	firstBoundaryCost, err := nodeChunkCost(depth, rawBoundaryNode, captureCommandBytes)
+	firstBoundaryCost, err := nodeChunkCost(depth, rawBoundaryNode)
 	if err != nil {
 		return readPlanChunks{}, err
 	}
@@ -553,7 +557,6 @@ func splitFirstRecordChunk(
 	recBoundaryCost, err := nodeChunkCost(
 		depth,
 		leaf(command("display-message", "-p", readBoundary)),
-		captureCommandBytes,
 	)
 	if err != nil {
 		return nil, nil, err
@@ -564,28 +567,28 @@ func splitFirstRecordChunk(
 		baseNodes = []wireNode{identityNode()}
 	}
 
-	used, err := commandBytes(g, baseNodes)
+	used, err := commandSize(g, baseNodes)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	splitIdx := 0
 	for splitIdx < len(requests) {
-		cost, costErr := nodeChunkCost(depth, requests[splitIdx].node, captureCommandBytes)
+		cost, costErr := nodeChunkCost(depth, requests[splitIdx].node)
 		if costErr != nil {
 			return nil, nil, costErr
 		}
 
 		step := cost
 		if splitIdx > 0 {
-			step += recBoundaryCost
+			step = step.add(recBoundaryCost)
 		}
 
-		if used+step > captureCommandBytes {
+		if !used.add(step).fits() {
 			break
 		}
 
-		used += step
+		used = used.add(step)
 		splitIdx++
 	}
 
@@ -601,11 +604,7 @@ func splitFollowUpRecordChunks(remaining []readRequest) ([][]readRequest, error)
 		return nil, nil
 	}
 
-	boundaryCost, err := nodeChunkCost(
-		1,
-		leaf(command("display-message", "-p", readBoundary)),
-		captureCommandBytes,
-	)
+	boundaryCost, err := nodeChunkCost(1, leaf(command("display-message", "-p", readBoundary)))
 	if err != nil {
 		return nil, err
 	}
@@ -613,26 +612,26 @@ func splitFollowUpRecordChunks(remaining []readRequest) ([][]readRequest, error)
 	var extra [][]readRequest
 
 	chunkStart := 0
-	chunkUsed := readFollowUpReserve
+	chunkUsed := followUpReserve()
 
 	for i, req := range remaining {
-		cost, costErr := nodeChunkCost(1, req.node, captureCommandBytes)
+		cost, costErr := nodeChunkCost(1, req.node)
 		if costErr != nil {
 			return nil, costErr
 		}
 
-		step := cost + boundaryCost
-		if readFollowUpReserve+step > captureCommandBytes {
+		step := cost.add(boundaryCost)
+		if !followUpReserve().add(step).fits() {
 			return nil, ErrInputLimit
 		}
 
-		if i > chunkStart && chunkUsed+step > captureCommandBytes {
+		if i > chunkStart && !chunkUsed.add(step).fits() {
 			extra = append(extra, remaining[chunkStart:i])
 			chunkStart = i
-			chunkUsed = readFollowUpReserve
+			chunkUsed = followUpReserve()
 		}
 
-		chunkUsed += step
+		chunkUsed = chunkUsed.add(step)
 	}
 
 	if chunkStart < len(remaining) {
@@ -648,11 +647,11 @@ func splitFirstRawChunk(
 	rawSections []rawSection,
 	rawBoundary string,
 	g *guard,
-	boundaryCost int,
+	boundaryCost commandCost,
 ) ([]rawSection, []rawSection, error) {
 	basePlan := buildReadPlanSections(probed, requests, nil, rawBoundary)
 
-	baseSize, err := commandBytes(g, basePlan.nodes)
+	baseSize, err := commandSize(g, basePlan.nodes)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -662,17 +661,17 @@ func splitFirstRawChunk(
 	used := baseSize
 
 	for splitIdx < len(rawSections) {
-		cost, costErr := nodeChunkCost(depth, rawSections[splitIdx].node, captureCommandBytes)
+		cost, costErr := nodeChunkCost(depth, rawSections[splitIdx].node)
 		if costErr != nil {
 			return nil, nil, costErr
 		}
 
-		step := cost + boundaryCost
-		if used+step > captureCommandBytes {
+		step := cost.add(boundaryCost)
+		if !used.add(step).fits() {
 			break
 		}
 
-		used += step
+		used = used.add(step)
 		splitIdx++
 	}
 
@@ -684,30 +683,33 @@ func splitFirstRawChunk(
 	return first, rawSections[splitIdx:], nil
 }
 
-func splitFollowUpRawChunks(remaining []rawSection, boundaryCost int) ([][]rawSection, error) {
+func splitFollowUpRawChunks(
+	remaining []rawSection,
+	boundaryCost commandCost,
+) ([][]rawSection, error) {
 	var extra [][]rawSection
 
 	chunkStart := 0
-	chunkUsed := readFollowUpReserve
+	chunkUsed := followUpReserve()
 
 	for i, sec := range remaining {
-		cost, costErr := nodeChunkCost(1, sec.node, captureCommandBytes)
+		cost, costErr := nodeChunkCost(1, sec.node)
 		if costErr != nil {
 			return nil, costErr
 		}
 
-		step := cost + boundaryCost
-		if readFollowUpReserve+step > captureCommandBytes {
+		step := cost.add(boundaryCost)
+		if !followUpReserve().add(step).fits() {
 			return nil, ErrInputLimit
 		}
 
-		if i > chunkStart && chunkUsed+step > captureCommandBytes {
+		if i > chunkStart && !chunkUsed.add(step).fits() {
 			extra = append(extra, remaining[chunkStart:i])
 			chunkStart = i
-			chunkUsed = readFollowUpReserve
+			chunkUsed = followUpReserve()
 		}
 
-		chunkUsed += step
+		chunkUsed = chunkUsed.add(step)
 	}
 
 	if chunkStart < len(remaining) {

@@ -3,6 +3,7 @@ package tmux
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -16,6 +17,28 @@ const (
 	minNoEchoControlCount = 2
 	approxArgsPerNode     = 3
 )
+
+const (
+	// tmux refuses a client command whose arguments exceed its 16 KiB message size; the
+	// rest of the message holds its header and the client's own flags.
+	commandMessageBytes = 12 << 10
+	// tmux's server rejects a client command with more than 1000 arguments.
+	commandMessageArgs    = 1000
+	commandSeparatorBytes = len(" ; ")
+)
+
+type commandCost struct {
+	bytes int
+	args  int
+}
+
+func (c commandCost) add(other commandCost) commandCost {
+	return commandCost{bytes: c.bytes + other.bytes, args: c.args + other.args}
+}
+
+func (c commandCost) fits() bool {
+	return c.bytes <= commandMessageBytes && c.args <= commandMessageArgs
+}
 
 const (
 	replyRaw replyMode = iota
@@ -1023,4 +1046,126 @@ func cloneResult(r Result) Result {
 	r.Stderr = bytes.Clone(r.Stderr)
 
 	return r
+}
+
+func chunkWireNodes(g *guard, nodes []wireNode) ([][]wireNode, error) {
+	base, err := commandSize(g, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	depth := guardNestingDepth(g)
+
+	var chunks [][]wireNode
+
+	start, size := 0, base
+
+	for i, node := range nodes {
+		cost, err := nodeChunkCost(depth, node)
+		if err != nil {
+			return nil, err
+		}
+
+		if !base.add(cost).fits() {
+			return nil, ErrInputLimit
+		}
+
+		if !size.add(cost).fits() {
+			chunks = append(chunks, nodes[start:i])
+			start, size = i, base
+		}
+
+		size = size.add(cost)
+	}
+
+	if start < len(nodes) {
+		chunks = append(chunks, nodes[start:])
+	}
+
+	return chunks, nil
+}
+
+func guardNestingDepth(g *guard) int {
+	if g == nil {
+		return 0
+	}
+
+	return 1 + len(g.links) + len(g.clients) + len(g.panes)
+}
+
+func nodeChunkCost(depth int, node wireNode) (commandCost, error) {
+	if depth == 0 {
+		return unguardedNodeCost(node)
+	}
+
+	c := wire.Counter{Limit: commandMessageBytes, N: 0, Err: nil}
+
+	var w io.Writer = &c
+	for range depth - 1 {
+		w = wire.QuoteWriter{W: w}
+	}
+
+	if err := writeNode(w, node); err != nil {
+		if errors.Is(err, wire.ErrEncodedSizeLimit) {
+			return commandCost{}, ErrInputLimit
+		}
+
+		return commandCost{}, err
+	}
+
+	// Each additional node in a guarded command list is preceded by " ; ", plus at most one
+	// trailing-semicolon escape byte in the outer argv element. The list is one argument.
+	return commandCost{bytes: int(c.N) + commandSeparatorBytes + 1, args: 0}, nil
+}
+
+func unguardedNodeCost(node wireNode) (commandCost, error) {
+	total := len(node.name) + 1
+
+	for _, a := range node.args {
+		if a.nested == nil {
+			n := len(a.text)
+			if strings.HasSuffix(a.text, ";") {
+				n++
+			}
+
+			total += n + 1
+
+			continue
+		}
+
+		c := wire.Counter{Limit: commandMessageBytes, N: 0, Err: nil}
+		if err := writeNodes(&c, a.nested); err != nil {
+			if errors.Is(err, wire.ErrEncodedSizeLimit) {
+				return commandCost{}, ErrInputLimit
+			}
+
+			return commandCost{}, err
+		}
+
+		const nestedArgOverhead = 2
+
+		total += int(c.N) + nestedArgOverhead
+	}
+
+	// The name, each argument, and the ";" separator are separate argv elements.
+	return commandCost{bytes: total + len(";") + 1, args: len(node.args) + 2}, nil
+}
+
+func commandSize(g *guard, nodes []wireNode) (commandCost, error) {
+	p := plan{nodes: nodes, mode: replyRaw, allowStart: false}
+	if g != nil {
+		p = g.wrap(p)
+	}
+
+	args, err := p.argv()
+	if err != nil {
+		return commandCost{}, err
+	}
+
+	size := commandCost{bytes: 0, args: len(args)}
+	for _, arg := range args {
+		size.bytes += len(arg) + 1
+	}
+
+	return size, nil
 }
