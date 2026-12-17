@@ -242,6 +242,11 @@ func testParseEnvironment3Part(t *testing.T) {
 	if p, ok := h.PaneID.Get(); !ok || p != "%17" {
 		t.Fatal(h)
 	}
+
+	hs, es := ParseTmuxVars(TmuxVars{TMUX: "/tmp/a,b,123,-1", TMUXPane: ""})
+	if es != nil || hs.SocketPath != "/tmp/a,b" || hs.PID != 123 || hs.SessionID != "" {
+		t.Fatalf("%#v %v", hs, es)
+	}
 }
 
 func testParseEnvironment2Part(t *testing.T) {

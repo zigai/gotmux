@@ -245,13 +245,18 @@ func parseTmux3Part(raw string, start int, end int) (string, int, SessionID, boo
 
 	parsedPID, err := strconv.ParseInt(raw[start+1:end], 10, 32)
 	p := int(parsedPID)
-	s := SessionID("$" + raw[end+1:])
 
 	sock := raw[:start]
 	if err != nil || p <= 0 || !filepath.IsAbs(sock) {
 		return "", 0, "", true, invalid("TMUX socket or PID")
 	}
 
+	// tmux writes -1 for a client without a session, as while it loads its configuration.
+	if raw[end+1:] == "-1" {
+		return sock, p, "", true, nil
+	}
+
+	s := SessionID("$" + raw[end+1:])
 	if !s.Valid() {
 		return "", 0, "", true, invalid("TMUX session ID")
 	}
