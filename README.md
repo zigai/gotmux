@@ -2,7 +2,7 @@
 
 gotmux is a Go library that controls [tmux](https://github.com/tmux/tmux). It creates and inspects sessions, windows, and panes, sends keys, and captures output.
 
-[![tests](https://img.shields.io/github/actions/workflow/status/zigai/gotmux/test.yml?branch=master&label=tests&labelColor=30363d)](https://github.com/zigai/gotmux/actions/workflows/test.yml)
+[![tests](https://img.shields.io/github/actions/workflow/status/zigai/gotmux/ci.yml?branch=master&label=tests&labelColor=30363d)](https://github.com/zigai/gotmux/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/zigai/gotmux?label=release&color=blue&logo=github&labelColor=30363d)](https://github.com/zigai/gotmux/releases/latest)
 [![go](https://img.shields.io/github/go-mod/go-version/zigai/gotmux?label=&logo=go&logoColor=white&labelColor=30363d)](go.mod)
 [![reference](https://img.shields.io/badge/reference-007d9c?logo=go&logoColor=white&labelColor=30363d)](https://pkg.go.dev/github.com/zigai/gotmux/tmux)
